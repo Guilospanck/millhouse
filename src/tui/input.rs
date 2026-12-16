@@ -77,6 +77,8 @@ pub enum Action {
     /// `T` on the projects part (or the jump box's `toolchains for <project>`): the
     /// selected project's toolchains box.
     Toolchains,
+    /// The jump box's `contexts`: this computer's contexts (view, edit, add, remove).
+    Contexts,
     Search,
     Keys,
     Jump,

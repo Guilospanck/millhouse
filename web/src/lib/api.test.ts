@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 vi.mock('./token', () => ({ getToken: () => 'tok' }))
 
 import {
-  answerTicket, checkClaudeToken, getCostToday, storeClaudeToken, getPlan, getPlaybook, getUsage, handBack, paneImage, putPlaybook,
+  answerTicket, checkClaudeToken, deleteContext, getContext, putContext, getCostToday, storeClaudeToken, getPlan, getPlaybook, getUsage, handBack, paneImage, putPlaybook,
   queue, refreshAgentSetup, removalPreview, removeProject, setAskBefore, setStatus, unqueue,
 } from './api'
 import { chooseComputer } from './computer'
@@ -33,6 +33,27 @@ describe('api client', () => {
     expect(JSON.parse(init.body as string)).toEqual({ confirm: 'bob', code: '3f9c' })
     expect(headers.get('Content-Type')).toBe('application/json')
     expect(headers.get('Authorization')).toBe('Bearer tok')
+  })
+
+  it('a context is read, replaced and removed on its own route', async () => {
+    await getContext('work')
+    expect(lastCall().url).toBe('/api/contexts/work')
+    await putContext('work', '[contexts.work]\n')
+    let c = lastCall()
+    expect(c.url).toBe('/api/contexts/work')
+    expect(c.init.method).toBe('PUT')
+    expect(JSON.parse(c.init.body as string)).toEqual({ text: '[contexts.work]\n' })
+    await deleteContext('work')
+    c = lastCall()
+    expect(c.url).toBe('/api/contexts/work')
+    expect(c.init.method).toBe('DELETE')
+    chooseComputer('mini')
+    try {
+      await getContext('work')
+      expect(lastCall().url).toBe('/api/computers/mini/proxy/contexts/work')
+    } finally {
+      chooseComputer(null)
+    }
   })
 
   it('putPlaybook sends PUT with text', async () => {

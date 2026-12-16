@@ -55,6 +55,7 @@
   import type { ToolchainsBox } from './lib/toolchains'
   import TokenBox from './lib/TokenBox.svelte'
   import ClaudeTokenBox from './lib/ClaudeTokenBox.svelte'
+  import ContextsBox from './lib/ContextsBox.svelte'
   import Usage from './lib/Usage.svelte'
   import Pane from './lib/Pane.svelte'
   import { today, usd } from './lib/usage'
@@ -129,6 +130,7 @@
     | { kind: 'playbook'; project: string }
     | { kind: 'token'; project: string }
     | { kind: 'claude-token' }
+    | { kind: 'contexts' }
 
   let focus = $state<Part>('board')
   let cursorId = $state<string | null>(null)
@@ -847,7 +849,7 @@
 
   /** The actions that act on the board's computer: they say it is off instead (`acts_on_board`). */
   const BOARD_ACTIONS = new Set<WebAction['name']>([
-    'Open', 'NewTicket', 'NewProject', 'RefreshAgents', 'RemoveProject', 'Toolchains', 'MoveCard', 'Edit', 'EditPlaybook', 'Queue', 'Unqueue', 'EnterSession', 'HandBack', 'ToggleAskBefore', 'OpenPr', 'TokenDialog', 'ClaudeToken', 'Search',
+    'Open', 'NewTicket', 'NewProject', 'RefreshAgents', 'RemoveProject', 'Toolchains', 'MoveCard', 'Edit', 'EditPlaybook', 'Queue', 'Unqueue', 'EnterSession', 'HandBack', 'ToggleAskBefore', 'OpenPr', 'TokenDialog', 'ClaudeToken', 'Contexts', 'Search',
   ])
 
   async function perform(a: WebAction) {
@@ -992,6 +994,9 @@
       case 'ClaudeToken':
         openOverlay({ kind: 'claude-token' })
         break
+      case 'Contexts':
+        openOverlay({ kind: 'contexts' })
+        break
       case 'TokenDialog':
         // A blocked ticket's box is in its drawer; otherwise the project's own.
         if (keyed && tokenForTicket(keyed, projects)) select(keyed.id)
@@ -1047,6 +1052,7 @@
     AskBefore: { name: 'ToggleAskBefore' },
     TokenDialog: { name: 'TokenDialog' },
     ClaudeToken: { name: 'ClaudeToken' },
+    Contexts: { name: 'Contexts' },
     RefreshAgents: { name: 'RefreshAgents' },
     Search: { name: 'Search' },
     Keys: { name: 'Keys' },
@@ -1608,6 +1614,10 @@
       </div>
     </Pane>
   </div>
+{/if}
+
+{#if overlay?.kind === 'contexts'}
+  <ContextsBox onclose={() => (overlay = null)} onflash={flash} />
 {/if}
 
 {#if overlay?.kind === 'claude-token'}

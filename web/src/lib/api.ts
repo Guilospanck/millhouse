@@ -2,7 +2,7 @@ import { apiPath, currentComputer } from './computer'
 import { ticketPath } from './ids'
 import { touch } from './own'
 import { getToken } from './token'
-import type { AddedComputer, AddedProject, ComputerEntry, NewComputer, Attachment, ContextsInfo, CostToday, CreatedProject, ExistingProject, ImageConfirmed, ImageIn, ImagePreview, MessageReply, Mode, NewProject, NewTicket, PlaybookView, ProjectEntry, RemovalPreview, Removed, RunnerStatus, SandboxSync, SavedEvents, SavedRun, Status, Summary, TokenStored, Ticket, TicketEntry, TicketPatch, TicketPlan, TokenHealth, ToolchainsInfo, ToolchainsSet, UsageReading } from './types'
+import type { AddedComputer, AddedProject, ComputerEntry, NewComputer, Attachment, ContextsInfo, ContextView, CostToday, CreatedProject, ExistingProject, ImageConfirmed, ImageIn, ImagePreview, MessageReply, Mode, NewProject, NewTicket, PlaybookView, ProjectEntry, RemovalPreview, Removed, RunnerStatus, SandboxSync, SavedEvents, SavedRun, Status, Summary, TokenStored, Ticket, TicketEntry, TicketPatch, TicketPlan, TokenHealth, ToolchainsInfo, ToolchainsSet, UsageReading } from './types'
 
 /** An API failure; `status` is the HTTP status. */
 export class ApiError extends Error {
@@ -52,6 +52,18 @@ export const getContexts = () => json<ContextsInfo>('/api/contexts')
 /** Write `[contexts.<name>]` into this computer's config; the server uses it at once. */
 export const addContext = (name: string, repo_url_template: string) =>
   post<{ name: string; repo_url_template: string }>('/api/contexts', { name, repo_url_template })
+/** One context: its settings, the projects using it and its table's text. */
+export const getContext = (name: string) => json<ContextView>(`/api/contexts/${enc(name)}`)
+/** Replace the context's table with `text` (422 carries the check's reason). */
+export const putContext = (name: string, text: string) =>
+  json<ContextView>(`/api/contexts/${enc(name)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text }),
+  })
+/** Remove the context's table (the server refuses while a project uses it). */
+export const deleteContext = (name: string) =>
+  json<{ removed: string }>(`/api/contexts/${enc(name)}`, { method: 'DELETE' })
 export const createProject = (p: NewProject) => post<CreatedProject>('/api/projects', p)
 export const addProject = (p: ExistingProject) => post<AddedProject>('/api/projects/existing', p)
 /** Store a project's GitHub token (trimmed); the answer lists the tickets queued. */

@@ -3052,6 +3052,119 @@ repo_url_template = "https://github.com/acme/{project}.git"
     }
 
     #[tokio::test]
+    async fn a_context_is_read_edited_and_removed_through_the_api() {
+        let a = app_with_projects("echo octo");
+        let home = a._dir.path().join("home");
+        let cfg = format!("# top\n{CFG}# tail\n");
+        std::fs::write(home.join("config.toml"), &cfg).unwrap();
+        let put = |name: &str, text: &str| {
+            json_req(
+                "PUT",
+                &format!("/api/contexts/{name}"),
+                serde_json::json!({ "text": text }),
+            )
+        };
+        let (s, v) = send_json(&a.app, req("GET", "/api/contexts/personal", Body::empty())).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["editable"], true);
+        assert_eq!(v["image"], "claude-code:latest");
+        assert_eq!(v["projects"], serde_json::json!([]));
+        assert!(
+            v["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("[contexts.personal]\n")
+        );
+        assert!(v["applies"].as_str().unwrap().contains("next run"));
+        let (_, v) = send_json(&a.app, req("GET", "/api/contexts", Body::empty())).await;
+        assert_eq!(v["details"][0]["name"], "personal");
+        assert!(v["applies"].is_string());
+        let (s, _) = send_json(&a.app, req("GET", "/api/contexts/work", Body::empty())).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        let (s, _) = send_json(&a.app, req("GET", "/api/contexts/a.b", Body::empty())).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+
+        let new = "[contexts.personal]\nrepo_url_template = \"https://github.com/me/{project}.git\"\nimage = \"mine:1\"\nstage_max_secs = 600\n";
+        let (s, v) = send_json(&a.app, put("personal", new)).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["image"], "mine:1");
+        assert_eq!(v["stage_max_secs"], 600);
+        let text = std::fs::read_to_string(home.join("config.toml")).unwrap();
+        assert!(
+            text.starts_with("# top\n") && text.ends_with("# tail\n"),
+            "{text}"
+        );
+        assert!(text.contains(new), "{text}");
+        // live: a new project of that context takes the new template
+        let (_, v) = send_json(&a.app, req("GET", "/api/contexts/personal", Body::empty())).await;
+        assert_eq!(
+            v["repo_url_template"],
+            "https://github.com/me/{project}.git"
+        );
+
+        for (name, text, code) in [
+            (
+                "personal",
+                "[contexts.work]\nrepo_url_template = \"https://github.com/me/{project}.git\"\n",
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                "personal",
+                "[contexts.personal]\nrepo_url_template = \"nope\"\n",
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            ("work", new, StatusCode::NOT_FOUND),
+            (
+                "personal",
+                &"#".repeat(70_000),
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+        ] {
+            let (s, v) = send_json(&a.app, put(name, text)).await;
+            assert_eq!(s, code, "{name}: {v}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(home.join("config.toml")).unwrap(),
+            text
+        );
+
+        // the only context stays; a second one can go, a used one cannot
+        let (s, _) = send_json(
+            &a.app,
+            req("DELETE", "/api/contexts/personal", Body::empty()),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CONFLICT);
+        let ok = serde_json::json!({"name":"work","repo_url_template":"https://github.com/octo/{project}.git"});
+        let (s, _) = send_json(&a.app, json_req("POST", "/api/contexts", ok.clone())).await;
+        assert_eq!(s, StatusCode::CREATED);
+        let (s, _) = send_json(&a.app, req("DELETE", "/api/contexts/work", Body::empty())).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(
+            !std::fs::read_to_string(home.join("config.toml"))
+                .unwrap()
+                .contains("contexts.work")
+        );
+        let (s, _) = send_json(&a.app, req("GET", "/api/contexts/work", Body::empty())).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        let (s, _) = send_json(&a.app, json_req("POST", "/api/contexts", ok)).await;
+        assert_eq!(s, StatusCode::CREATED);
+        let new = serde_json::json!({"name":"foo","context":"work"});
+        let (s, _) = send_json(&a.app, json_req("POST", "/api/projects/existing", new)).await;
+        assert_eq!(s, StatusCode::CREATED);
+        let (s, v) = send_json(&a.app, req("GET", "/api/contexts/work", Body::empty())).await;
+        assert_eq!(
+            (s, &v["projects"]),
+            (StatusCode::OK, &serde_json::json!(["foo"]))
+        );
+        let (s, v) = send_json(&a.app, req("DELETE", "/api/contexts/work", Body::empty())).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("foo"), "{v}");
+        let (_, v) = send_json(&a.app, req("GET", "/api/contexts", Body::empty())).await;
+        assert_eq!(v["details"][1]["projects"], serde_json::json!(["foo"]));
+    }
+
+    #[tokio::test]
     async fn post_agent_setup_returns_rows() {
         let d = tempfile::tempdir().unwrap();
         let osh = d.path().join("osh");

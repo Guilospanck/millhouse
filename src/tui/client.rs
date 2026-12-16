@@ -826,6 +826,44 @@ impl Api {
         self.post("/api/contexts", Some(&body), CALL_WAIT).await
     }
 
+    /// One context: its settings, the projects using it and the text of its table.
+    pub async fn context(&self, name: &str) -> Result<Value, ApiErr> {
+        if !file_name_ok(name) {
+            return Err(ApiErr::local(format!("not a context name: {name}")));
+        }
+        self.get(&format!("/api/contexts/{name}")).await
+    }
+
+    /// Replace the context's table with `text`; a text the server's check refuses comes
+    /// back as the error (status 422), its reason as the message.
+    pub async fn save_context(&self, name: &str, text: &str) -> Result<Value, ApiErr> {
+        if !file_name_ok(name) {
+            return Err(ApiErr::local(format!("not a context name: {name}")));
+        }
+        let body = serde_json::json!({ "text": text });
+        self.call(
+            reqwest::Method::PUT,
+            &format!("/api/contexts/{name}"),
+            Some(&body),
+            CALL_WAIT,
+        )
+        .await
+    }
+
+    /// Remove the context's table (the server refuses while a project uses it).
+    pub async fn remove_context(&self, name: &str) -> Result<Value, ApiErr> {
+        if !file_name_ok(name) {
+            return Err(ApiErr::local(format!("not a context name: {name}")));
+        }
+        self.call(
+            reqwest::Method::DELETE,
+            &format!("/api/contexts/{name}"),
+            None,
+            CALL_WAIT,
+        )
+        .await
+    }
+
     /// Add a project that already has a repository.
     pub async fn add_project(&self, p: &Value) -> Result<Value, ApiErr> {
         self.post("/api/projects/existing", Some(p), PROJECT_WAIT)

@@ -515,7 +515,10 @@ pub fn switch_board(
     app.reset_board(&c);
     // a refused playbook save is kept: its text is the owner's, and it is saved to its own
     // computer (see `api_for`)
-    if !matches!(ui.overlay, Some(Overlay::PlaybookError { .. })) {
+    if !matches!(
+        ui.overlay,
+        Some(Overlay::PlaybookError { .. } | Overlay::ContextError { .. })
+    ) {
         ui.overlay = None;
     }
     let api = base.for_computer(&c.computer);
@@ -530,7 +533,9 @@ pub fn switch_board(
 /// moved to another computer while the editor was open.
 fn api_for(call: &Call, board: &Api, base: &Api) -> Api {
     match call {
-        Call::SavePlaybook { computer, .. } => base.for_computer(computer),
+        Call::SavePlaybook { computer, .. } | Call::SaveContext { computer, .. } => {
+            base.for_computer(computer)
+        }
         _ => board.clone(),
     }
 }
@@ -870,6 +875,7 @@ fn start_over<B: ratatui::backend::Backend>(terminal: &mut Terminal<B>, backend:
 /// suspend is in `exted` and the overlay, which have tests.
 async fn run_edit_playbook(
     (computer, project, text): (String, String, String),
+    context: bool,
     app: &mut App,
     ui: &mut Ui,
     keys: &mut Option<EventStream>,
@@ -919,18 +925,28 @@ async fn run_edit_playbook(
         Err(_) => return app.set_flash("the editor task failed", now()),
     };
     match outcome {
+        EditOutcome::Unchanged if context => app.set_flash("context unchanged", now()),
         EditOutcome::Unchanged => app.set_flash("playbook unchanged", now()),
         EditOutcome::Failed(_) => {
             app.set_flash("editor exited with an error; nothing saved", now());
         }
         EditOutcome::Changed(text) => {
-            ui.jobs.push(Job::Call {
-                r#gen: app.board_gen,
-                call: Call::SavePlaybook {
+            let call = if context {
+                Call::SaveContext {
+                    computer,
+                    name: project,
+                    text,
+                }
+            } else {
+                Call::SavePlaybook {
                     computer,
                     project,
                     text,
-                },
+                }
+            };
+            ui.jobs.push(Job::Call {
+                r#gen: app.board_gen,
+                call,
             });
         }
     }
@@ -1100,14 +1116,23 @@ async fn event_loop(
                 });
                 continue;
             }
-            if let Job::EditPlaybook {
-                computer,
-                project,
-                text,
-            } = job
-            {
+            let edit = match &job {
+                Job::EditPlaybook {
+                    computer,
+                    project,
+                    text,
+                } => Some(((computer.clone(), project.clone(), text.clone()), false)),
+                Job::EditContext {
+                    computer,
+                    name,
+                    text,
+                } => Some(((computer.clone(), name.clone(), text.clone()), true)),
+                _ => None,
+            };
+            if let Some((target, context)) = edit {
                 run_edit_playbook(
-                    (computer, project, text),
+                    target,
+                    context,
                     &mut app,
                     &mut ui,
                     &mut keys,
@@ -1581,6 +1606,23 @@ mod tests {
         };
         let on_mini = base.for_computer("mini");
         assert_eq!(api_for(&other, &on_mini, &base).computer(), Some("mini"));
+    }
+
+    #[test]
+    fn a_context_save_goes_to_its_own_computer() {
+        let base = Api::new(1, "t".into());
+        let board = base.for_computer(this_computer());
+        let save = Call::SaveContext {
+            computer: "mini".into(),
+            name: "work".into(),
+            text: "t".into(),
+        };
+        assert_eq!(api_for(&save, &board, &base).computer(), Some("mini"));
+        let read = Call::ContextText {
+            name: "work".into(),
+        };
+        let on_mini = base.for_computer("mini");
+        assert_eq!(api_for(&read, &on_mini, &base).computer(), Some("mini"));
     }
 
     #[tokio::test]

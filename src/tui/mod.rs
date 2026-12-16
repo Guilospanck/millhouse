@@ -7,6 +7,7 @@ pub mod claude_token_box;
 pub mod client;
 pub mod clipboard;
 pub mod computer_box;
+pub mod contexts_box;
 pub mod editor;
 pub mod exted;
 pub mod follow;

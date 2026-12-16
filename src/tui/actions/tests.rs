@@ -102,6 +102,18 @@ impl ApiLike for &Fake {
         self.log(format!("add_context {name} {template}"))?;
         Ok(json!({}))
     }
+    async fn context(&self, name: &str) -> Result<Value, ApiErr> {
+        self.log(format!("context {name}"))?;
+        Ok(json!({"name": name, "text": format!("[contexts.{name}]\n"), "editable": true}))
+    }
+    async fn save_context(&self, name: &str, text: &str) -> Result<Value, ApiErr> {
+        self.log(format!("save_context {name} {text}"))?;
+        Ok(json!({"name": name, "text": text, "editable": true}))
+    }
+    async fn remove_context(&self, name: &str) -> Result<Value, ApiErr> {
+        self.log(format!("remove_context {name}"))?;
+        Ok(json!({"removed": name}))
+    }
     async fn refresh_agent_setup(&self, project: &str) -> Result<Vec<Value>, ApiErr> {
         self.log(format!("refresh_agent_setup {project}"))?;
         Ok(self.rows.borrow().clone())
@@ -4703,4 +4715,158 @@ async fn a_bad_claude_token_opens_the_box_once() {
     f.app.in_session = false;
     auto_open_claude_token(&f.app, &mut f.ui);
     assert!(matches!(f.ui.overlay, Some(Overlay::ClaudeToken(_))));
+}
+
+fn two_contexts(f: &Fix) {
+    *f.fake.contexts.borrow_mut() = json!({
+        "contexts": ["personal", "work"], "available": [],
+        "config_path": "/h/config.toml",
+        "default_template": "https://github.com/me/{project}.git",
+        "applies": "applies at the next run",
+        "details": [
+            {"name": "personal", "repo_url_template": "https://github.com/me/{project}.git",
+             "image": "claude-code:latest", "providers": ["claude-code"], "toolchains": [],
+             "stage_max_secs": null, "projects": ["app"]},
+            {"name": "work", "repo_url_template": "git@x:o/{project}.git",
+             "image": "claude-code:latest", "providers": ["claude-code"], "toolchains": [],
+             "stage_max_secs": null, "projects": []},
+        ],
+    });
+}
+
+#[tokio::test]
+async fn the_jump_boxs_contexts_opens_the_contexts_view() {
+    let mut f = fix();
+    two_contexts(&f);
+    f.act(Action::Contexts).await;
+    settle(&mut f).await;
+    let Some(Overlay::Contexts(b)) = &f.ui.overlay else {
+        panic!("no contexts view")
+    };
+    assert_eq!(b.rows.len(), 2);
+    assert_eq!(b.applies, "applies at the next run");
+}
+
+#[tokio::test]
+async fn e_in_the_contexts_view_fetches_the_table_and_hands_it_to_the_editor() {
+    let mut f = fix();
+    two_contexts(&f);
+    f.act(Action::Contexts).await;
+    settle(&mut f).await;
+    f.key(KeyCode::Char('j')).await;
+    f.key(KeyCode::Char('e')).await;
+    settle(&mut f).await;
+    assert_eq!(
+        f.ui.jobs,
+        vec![Job::EditContext {
+            computer: f.app.computer.clone(),
+            name: "work".into(),
+            text: "[contexts.work]\n".into()
+        }]
+    );
+    // the view stays under the editor
+    assert!(matches!(f.ui.overlay, Some(Overlay::Contexts(_))));
+}
+
+#[tokio::test]
+async fn a_saved_context_flashes_and_refreshes_the_view_and_a_refused_one_keeps_the_text() {
+    let mut f = fix();
+    two_contexts(&f);
+    f.act(Action::Contexts).await;
+    settle(&mut f).await;
+    let save = Call::SaveContext {
+        computer: f.app.computer.clone(),
+        name: "work".into(),
+        text: "T2".into(),
+    };
+    let saved = run_call(&&f.fake, &save).await;
+    called(&mut f.app, &mut f.ui, save.clone(), saved, 0, f.now);
+    assert!(f.flash().is_some_and(|m| m.contains("context work saved")));
+    assert!(f.fake.calls().contains(&"save_context work T2".to_string()));
+    assert_eq!(
+        f.ui.jobs,
+        [Job::Call {
+            r#gen: 0,
+            call: Call::ContextsBox
+        }]
+    );
+    // a refused text waits for the open view to close, then opens with the text
+    f.fake.fail_with(Some(422), "line 2: bad");
+    let refused = run_call(&&f.fake, &save).await;
+    called(&mut f.app, &mut f.ui, save, refused, 0, f.now);
+    assert!(matches!(f.ui.overlay, Some(Overlay::Contexts(_))));
+    f.key(KeyCode::Esc).await;
+    f.ui.open_pending();
+    assert!(matches!(
+        &f.ui.overlay,
+        Some(Overlay::ContextError { name, text, error, confirm_discard: false, .. })
+            if name == "work" && text == "T2" && error == "line 2: bad"
+    ));
+    // `enter` reopens the editor with the same text; `esc` then `y` discards
+    f.key(KeyCode::Enter).await;
+    assert_eq!(
+        f.ui.jobs.last(),
+        Some(&Job::EditContext {
+            computer: f.app.computer.clone(),
+            name: "work".into(),
+            text: "T2".into()
+        })
+    );
+    f.ui.jobs.clear();
+    f.ui.overlay = Some(Overlay::ContextError {
+        computer: "x".into(),
+        name: "work".into(),
+        text: "T2".into(),
+        error: "e".into(),
+        confirm_discard: false,
+    });
+    f.key(KeyCode::Esc).await;
+    f.key(KeyCode::Char('y')).await;
+    assert!(f.ui.overlay.is_none() && f.ui.jobs.is_empty());
+}
+
+#[tokio::test]
+async fn a_context_is_removed_after_a_confirm_and_never_while_a_project_uses_it() {
+    let mut f = fix();
+    two_contexts(&f);
+    f.act(Action::Contexts).await;
+    settle(&mut f).await;
+    // personal is used by app
+    f.key(KeyCode::Char('x')).await;
+    assert!(f.fake.calls().is_empty());
+    let Some(Overlay::Contexts(b)) = &f.ui.overlay else {
+        panic!()
+    };
+    assert!(
+        b.message
+            .as_deref()
+            .is_some_and(|m| m.contains("used by app"))
+    );
+    f.key(KeyCode::Char('j')).await;
+    f.key(KeyCode::Char('x')).await;
+    f.key(KeyCode::Char('y')).await;
+    settle(&mut f).await;
+    assert_eq!(f.fake.calls(), ["remove_context work"]);
+    assert_eq!(f.flash().as_deref(), Some("context work removed"));
+}
+
+#[tokio::test]
+async fn a_context_is_added_from_the_view_with_the_url_prefilled() {
+    let mut f = fix();
+    one_context_server(&f);
+    // one_context_server has no details: give it
+    let mut v = f.fake.contexts.borrow().clone();
+    v["details"] = json!([{"name": "personal", "repo_url_template": "u/{project}", "image": "i",
+        "providers": [], "toolchains": [], "stage_max_secs": null, "projects": []}]);
+    *f.fake.contexts.borrow_mut() = v;
+    f.act(Action::Contexts).await;
+    settle(&mut f).await;
+    f.key(KeyCode::Char('a')).await;
+    f.key(KeyCode::Enter).await;
+    settle(&mut f).await;
+    assert_eq!(
+        f.fake.calls(),
+        ["add_context work https://github.com/me/{project}.git"]
+    );
+    assert!(f.flash().is_some_and(|m| m.contains("context work added")));
 }

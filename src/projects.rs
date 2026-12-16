@@ -466,6 +466,15 @@ fn token_info(repo_url: Option<&str>) -> Option<GithubTokenInfo> {
     })
 }
 
+fn context_error(e: crate::config::ContextEditError) -> ProjectError {
+    use crate::config::ContextEditError as E;
+    match e {
+        E::NotFound(m) => ProjectError::NotFound(m),
+        E::Invalid(m) => ProjectError::Invalid(m),
+        E::Io(m) => ProjectError::Io(m),
+    }
+}
+
 fn context_key(c: Context) -> &'static str {
     match c {
         Context::Personal => "personal",
@@ -779,6 +788,38 @@ pub struct ContextsInfo {
     pub config_path: String,
     /// The `repo_url_template` to start a new context from (the GitHub owner filled in when `gh` knows it).
     pub default_template: String,
+    /// Each context the config has with its settings and the projects using it.
+    pub details: Vec<ContextSummary>,
+    /// What a change to a context means for work that is running or yet to run.
+    pub applies: &'static str,
+}
+
+/// What a change to a context does, as the contexts view says it.
+pub const CONTEXT_APPLIES: &str = "A change applies from the next run that starts: it reads the context then, and makes the project's sandbox from it when none exists. A run already going keeps what it started with. A sandbox that already exists is left as it is (osh keeps its image, providers, toolchains and repository): an image or providers change reaches only sandboxes made afterwards.";
+
+/// One context with its settings and the projects that use it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ContextSummary {
+    pub name: String,
+    pub repo_url_template: String,
+    pub image: String,
+    pub providers: Vec<String>,
+    pub toolchains: Vec<String>,
+    pub stage_max_secs: Option<u64>,
+    pub projects: Vec<String>,
+}
+
+/// What `GET /api/contexts/<name>` answers: the context, and the text of its table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ContextView {
+    #[serde(flatten)]
+    pub context: ContextSummary,
+    /// The `[contexts.<name>]` table as `config.toml` has it.
+    pub text: String,
+    /// Whether `PUT` can replace the table (false for one the file writes inline).
+    pub editable: bool,
+    pub config_path: String,
+    pub applies: &'static str,
 }
 
 /// Asks osh which sandboxes exist.
@@ -1187,18 +1228,132 @@ impl Projects {
     /// have, the config file, and the GitHub owner to prefill a new context's URL with.
     pub async fn contexts_info(&self) -> ContextsInfo {
         let have = self.context_names();
+        let used = self.projects_by_context().await;
         ContextsInfo {
             available: crate::config::CONTEXT_NAMES
                 .iter()
                 .filter(|n| !have.iter().any(|h| h == *n))
                 .map(|n| n.to_string())
                 .collect(),
+            details: have.iter().filter_map(|n| self.summary(n, &used)).collect(),
             contexts: have,
             config_path: self.config_path().display().to_string(),
             default_template: crate::config::default_template(
                 self.inner.gh.login().await.as_deref(),
             ),
+            applies: CONTEXT_APPLIES,
         }
+    }
+
+    /// Context key -> the projects whose file names it, and the projects whose file cannot
+    /// be read (they may use any).
+    async fn projects_by_context(&self) -> (BTreeMap<String, Vec<String>>, Vec<String>) {
+        let mut by = BTreeMap::<String, Vec<String>>::new();
+        let mut unreadable = Vec::new();
+        for e in self.list().await {
+            match e.context {
+                Some(c) => by
+                    .entry(context_key(c).to_string())
+                    .or_default()
+                    .push(e.name),
+                None => unreadable.push(e.name),
+            }
+        }
+        (by, unreadable)
+    }
+
+    fn summary(
+        &self,
+        name: &str,
+        used: &(BTreeMap<String, Vec<String>>, Vec<String>),
+    ) -> Option<ContextSummary> {
+        let c = self.inner.contexts.get(name)?;
+        Some(ContextSummary {
+            name: name.to_string(),
+            repo_url_template: c.repo_url_template,
+            image: c.image,
+            providers: c.providers,
+            toolchains: c.toolchains,
+            stage_max_secs: c.stage_max_secs,
+            projects: used.0.get(name).cloned().unwrap_or_default(),
+        })
+    }
+
+    /// One context: its settings, the projects using it and the text of its table.
+    pub async fn context_view(&self, name: &str) -> Result<ContextView, ProjectError> {
+        let used = self.projects_by_context().await;
+        let home = self.inner.home.clone();
+        let n = name.to_string();
+        let (text, editable) = blocking(move || crate::config::context_text(&home, &n))
+            .await
+            .map_err(|e| ProjectError::Io(e.to_string()))?
+            .map_err(context_error)?;
+        let context = self.summary(name, &used).ok_or_else(|| {
+            ProjectError::NotFound(format!("this computer's config has no [contexts.{name}]"))
+        })?;
+        Ok(ContextView {
+            context,
+            text,
+            editable,
+            config_path: self.config_path().display().to_string(),
+            applies: CONTEXT_APPLIES,
+        })
+    }
+
+    /// Replaces `[contexts.<name>]` with `text` (checked; see
+    /// [`crate::config::edit_context`]) and makes it live: no restart.
+    pub fn edit_context(&self, name: &str, text: &str) -> Result<ContextConfig, ProjectError> {
+        let _g = self
+            .inner
+            .config_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.inner.contexts.get(name).is_none() {
+            return Err(ProjectError::NotFound(format!(
+                "this computer's config has no [contexts.{name}]"
+            )));
+        }
+        let c = crate::config::edit_context(&self.inner.home, name, text).map_err(context_error)?;
+        self.inner.contexts.insert(name, c.clone());
+        self.changed();
+        Ok(c)
+    }
+
+    /// Removes `[contexts.<name>]` when no project uses it.
+    pub async fn remove_context(&self, name: &str) -> Result<(), ProjectError> {
+        let used = self.projects_by_context().await;
+        let this = self.clone();
+        let name = name.to_string();
+        blocking(move || {
+            let _g = this
+                .inner
+                .config_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if this.inner.contexts.get(&name).is_none() {
+                return Err(ProjectError::NotFound(format!(
+                    "this computer's config has no [contexts.{name}]"
+                )));
+            }
+            if let Some(p) = used.0.get(&name).filter(|p| !p.is_empty()) {
+                return Err(ProjectError::Busy(format!(
+                    "[contexts.{name}] is used by {}: move or remove them first",
+                    p.join(", ")
+                )));
+            }
+            if !used.1.is_empty() {
+                return Err(ProjectError::Busy(format!(
+                    "the project file of {} cannot be read, so it may use [contexts.{name}]: fix it first",
+                    used.1.join(", ")
+                )));
+            }
+            crate::config::remove_context_table(&this.inner.home, &name).map_err(context_error)?;
+            this.inner.contexts.remove(&name);
+            this.changed();
+            Ok(())
+        })
+        .await
+        .map_err(|e| ProjectError::Io(e.to_string()))?
     }
 
     /// Writes `[contexts.<name>]` to the config (see [`crate::config::add_context`]) and

@@ -557,6 +557,15 @@ pub fn router_with_remotes(
                 .layer(DefaultBodyLimit::max(4096)),
         )
         .route(
+            "/contexts/{name}",
+            get(get_context)
+                .put(put_context)
+                .delete(delete_context)
+                .layer(DefaultBodyLimit::max(
+                    crate::config::MAX_CONTEXT_TEXT_BYTES + 4096,
+                )),
+        )
+        .route(
             "/projects/{name}",
             delete(remove_project).layer(DefaultBodyLimit::max(4096)),
         )
@@ -831,6 +840,86 @@ async fn add_context(
         Json(serde_json::json!({"name": b.name, "repo_url_template": c.repo_url_template})),
     )
         .into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContextBody {
+    text: String,
+}
+
+/// 400 for a name that cannot be a context's.
+fn context_name(name: &str) -> Result<(), ApiError> {
+    if name.is_empty()
+        || name.len() > 32
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("not a valid context name: {name}"),
+        ));
+    }
+    Ok(())
+}
+
+/// `GET /api/contexts/<name>`: the context's settings, the projects that use it and the
+/// text of its `[contexts.<name>]` table. 400 for a bad name, 404 for a context the config
+/// lacks.
+async fn get_context(
+    State(s): State<AppState>,
+    ApiPath(name): ApiPath<String>,
+) -> Result<Response, ApiError> {
+    context_name(&name)?;
+    let v = projects_of(&s)?.context_view(&name).await?;
+    Ok(Json(v).into_response())
+}
+
+/// `PUT /api/contexts/<name>` (body `{"text": "<the table>"}`): check the text and replace
+/// that table in config.toml in one atomic write; live at once. 413 for a text over the
+/// limit, 422 for one the check refuses (nothing is written).
+async fn put_context(
+    State(s): State<AppState>,
+    ApiPath(name): ApiPath<String>,
+    ApiJson(b): ApiJson<ContextBody>,
+) -> Result<Response, ApiError> {
+    context_name(&name)?;
+    if b.text.len() > crate::config::MAX_CONTEXT_TEXT_BYTES {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "context text is over {} bytes",
+                crate::config::MAX_CONTEXT_TEXT_BYTES
+            ),
+        ));
+    }
+    let p = projects_of(&s)?;
+    match p.edit_context(&name, &b.text) {
+        Ok(_) => {}
+        Err(crate::projects::ProjectError::Invalid(m)) => {
+            return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, m));
+        }
+        Err(e) => return Err(e.into()),
+    }
+    let v = p.context_view(&name).await?;
+    Ok(Json(v).into_response())
+}
+
+/// `DELETE /api/contexts/<name>`: remove the table when no project uses it (409 names the
+/// projects) and it is not the only context.
+async fn delete_context(
+    State(s): State<AppState>,
+    ApiPath(name): ApiPath<String>,
+) -> Result<Response, ApiError> {
+    context_name(&name)?;
+    match projects_of(&s)?.remove_context(&name).await {
+        Err(crate::projects::ProjectError::Invalid(m)) => {
+            Err(ApiError::new(StatusCode::CONFLICT, m))
+        }
+        Err(e) => Err(e.into()),
+        Ok(()) => Ok(Json(serde_json::json!({ "removed": name })).into_response()),
+    }
 }
 
 async fn create_project(

@@ -6,6 +6,7 @@ use crate::tui::claude_token_box::{self, ClaudeTokenBox, ClaudeTokenState};
 use crate::tui::computer_box::{
     CompField, CompState, ComputerForm, RemoveCompState, RemoveComputerBox,
 };
+use crate::tui::contexts_box::{self, ContextsBox, Phase as ContextsPhase};
 use crate::tui::editor::{Editor, Mode};
 use crate::tui::forms::{
     COMPUTER_NOTE, JumpBox, JumpItem, JumpRow, ProjectField, ProjectForm, SHOWN, TOOLCHAINS_HELP,
@@ -51,32 +52,20 @@ fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
             error,
             confirm_discard,
             ..
-        } => {
-            // The location is the first line, the reason the last (the toml crate's shape).
-            let mut shown: Vec<String> = Vec::new();
-            let mut it = error
-                .lines()
-                .map(crate::tui::actions::clean)
-                .filter(|l| !l.is_empty());
-            if let Some(first) = it.next() {
-                shown.push(first);
-            }
-            if let Some(last) = it.next_back() {
-                shown.push(last);
-            }
-            let mut v: Vec<Line<'static>> = shown
-                .iter()
-                .flat_map(|l| wrap(l, text_w(f.area()), ""))
-                .map(|l| Line::styled(l, theme::fg(theme::FAILED)))
-                .collect();
-            v.push(Line::raw(""));
-            v.push(keys_line(if *confirm_discard {
-                "discard your edits? y/n"
-            } else {
-                "enter/r reopen the editor  d discard  esc discard…"
-            }));
-            (format!("playbook not saved ({project})"), v)
-        }
+        } => (
+            format!("playbook not saved ({project})"),
+            refused_lines(error, *confirm_discard, text_w(f.area())),
+        ),
+        Overlay::ContextError {
+            name,
+            error,
+            confirm_discard,
+            ..
+        } => (
+            format!("context not saved ({name})"),
+            refused_lines(error, *confirm_discard, text_w(f.area())),
+        ),
+        Overlay::Contexts(b) => ("contexts".to_string(), contexts_lines(b, text_w(f.area()))),
         Overlay::Keys => (
             "keys".to_string(),
             keys(app.shift_enter)
@@ -574,6 +563,92 @@ fn image_lines(b: &ImageBox, w: usize, room: usize) -> Vec<Line<'static>> {
     let top = b.scroll.min(body.len().saturating_sub(room));
     let mut v: Vec<Line<'static>> = body.into_iter().skip(top).take(room).collect();
     v.extend(foot);
+    v
+}
+
+/// What a refused save shows: the reason (the toml crate's shape has the location first and
+/// the cause last) and the keys.
+fn refused_lines(error: &str, confirm_discard: bool, w: usize) -> Vec<Line<'static>> {
+    let mut shown: Vec<String> = Vec::new();
+    let mut it = error
+        .lines()
+        .map(crate::tui::actions::clean)
+        .filter(|l| !l.is_empty());
+    if let Some(first) = it.next() {
+        shown.push(first);
+    }
+    if let Some(last) = it.next_back() {
+        shown.push(last);
+    }
+    let mut v: Vec<Line<'static>> = shown
+        .iter()
+        .flat_map(|l| wrap(l, w, ""))
+        .map(|l| Line::styled(l, theme::fg(theme::FAILED)))
+        .collect();
+    v.push(Line::raw(""));
+    v.push(keys_line(if confirm_discard {
+        "discard your edits? y/n"
+    } else {
+        "enter/r reopen the editor  d discard  esc discard…"
+    }));
+    v
+}
+
+/// The contexts view: one line per context, the selected one with its settings and the
+/// projects using it, what a change means, then the keys (or the add field, or the
+/// removal question).
+fn contexts_lines(b: &ContextsBox, w: usize) -> Vec<Line<'static>> {
+    let mut v = Vec::new();
+    for (i, r) in b.rows.iter().enumerate() {
+        let at = i == b.cursor;
+        let style = if at {
+            theme::bold(theme::BRIGHT)
+        } else {
+            theme::text()
+        };
+        v.push(Line::styled(
+            format!("{} {}", if at { ">" } else { " " }, r.name),
+            style,
+        ));
+        if at {
+            for d in contexts_box::detail_lines(r) {
+                for l in wrap_hard(&d, w.saturating_sub(2), "    ") {
+                    v.push(Line::styled(format!("  {l}"), theme::text()));
+                }
+            }
+        }
+    }
+    if b.rows.is_empty() {
+        v.push(Line::styled("no contexts in the config", theme::faint()));
+    }
+    v.push(Line::raw(""));
+    faint_wrapped(&mut v, &format!("config: {}", b.config_path), w);
+    if !b.applies.is_empty() {
+        faint_wrapped(&mut v, &b.applies, w);
+    }
+    if let Some(m) = &b.message {
+        v.extend(rows(m, w, "", theme::fg(theme::NEEDS_YOU)));
+    }
+    match &b.phase {
+        ContextsPhase::Viewing => v.push(keys_line(contexts_box::HINT)),
+        ContextsPhase::Adding { name, field } => {
+            v.push(Line::raw(""));
+            v.push(Line::styled(
+                format!("clone URL for the new {name} context"),
+                theme::faint(),
+            ));
+            v.push(Line::from(vec![
+                Span::styled("url  ", theme::faint()),
+                Span::styled(field.window(w.saturating_sub(5)), theme::text()),
+            ]));
+            v.push(keys_line("enter adds it · esc cancels"));
+        }
+        ContextsPhase::ConfirmRemove(name) => v.push(Line::styled(
+            format!("remove [contexts.{name}] from config.toml? y/n"),
+            theme::fg(theme::NEEDS_YOU),
+        )),
+        ContextsPhase::Waiting(t) => v.push(Line::styled(t.clone(), theme::faint())),
+    }
     v
 }
 
@@ -1295,6 +1370,65 @@ mod tests {
                 .sum::<usize>()
                 <= 10
         }));
+    }
+
+    #[test]
+    fn the_contexts_view_shows_the_settings_the_users_and_what_a_change_means() {
+        let mut b = ContextsBox::from_value(&serde_json::json!({
+            "contexts": ["personal", "work"], "available": [], "config_path": "/h/config.toml",
+            "default_template": "u", "applies": "A change applies from the next run that starts.",
+            "details": [
+                {"name": "personal", "repo_url_template": "https://github.com/me/{project}.git",
+                 "image": "claude-code:latest", "providers": ["claude-code"], "toolchains": ["go"],
+                 "stage_max_secs": 900, "projects": ["app", "lib"]},
+                {"name": "work", "repo_url_template": "git@x:o/{project}.git", "image": "i",
+                 "providers": [], "toolchains": [], "stage_max_secs": null, "projects": []},
+            ],
+        }))
+        .unwrap();
+        let s = screen(&Overlay::Contexts(b.clone()), 70, 30);
+        for want in [
+            "> personal",
+            "image: claude-code:latest",
+            "toolchains: go",
+            "stage limit: 900 s",
+            "used by: app, lib",
+            "work",
+            "config: /h/config.toml",
+            "A change applies from the next run that starts.",
+            "e edit",
+        ] {
+            assert!(s.contains(want), "{want}\n{s}");
+        }
+        // only the selected one shows its settings
+        assert!(!s.contains("git@x:o"), "{s}");
+        b.cursor = 1;
+        let s = screen(&Overlay::Contexts(b.clone()), 70, 30);
+        assert!(
+            s.contains("used by: no project") && s.contains("git@x:o"),
+            "{s}"
+        );
+        b.phase = ContextsPhase::ConfirmRemove("work".into());
+        let s = screen(&Overlay::Contexts(b), 70, 30);
+        assert!(
+            s.contains("remove [contexts.work] from config.toml? y/n"),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn a_refused_context_save_shows_the_reason_and_the_keys() {
+        let o = Overlay::ContextError {
+            computer: "x".into(),
+            name: "work".into(),
+            text: "t".into(),
+            error: "the table is [contexts.work]: it cannot be renamed".into(),
+            confirm_discard: false,
+        };
+        let s = screen(&o, 70, 20);
+        assert!(s.contains("context not saved (work)"), "{s}");
+        assert!(s.contains("cannot be renamed"), "{s}");
+        assert!(s.contains("enter/r reopen the editor"), "{s}");
     }
 
     #[test]

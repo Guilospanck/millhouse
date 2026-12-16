@@ -9,6 +9,29 @@ export interface ContextsInfo {
   config_path: string
   /** The clone URL a new context starts from (the GitHub owner filled in when `gh` knows it). */
   default_template: string
+  /** Each context the config has, with its settings and the projects using it. */
+  details?: ContextSummary[]
+  /** What a change to a context means for work running or yet to run. */
+  applies?: string
+}
+
+export interface ContextSummary {
+  name: string
+  repo_url_template: string
+  image: string
+  providers: string[]
+  toolchains: string[]
+  stage_max_secs: number | null
+  projects: string[]
+}
+
+/** `GET /api/contexts/<name>`: the summary and the text of its `[contexts.<name>]` table. */
+export interface ContextView extends ContextSummary {
+  text: string
+  /** False for a context the file writes inline (the table cannot be replaced). */
+  editable: boolean
+  config_path: string
+  applies: string
 }
 
 export interface Attachment {

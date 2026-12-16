@@ -7,6 +7,7 @@ use super::claude_token_box::ClaudeTokenBox;
 use super::client::{Api, ApiErr, DoneKind, Msg};
 use super::clipboard::Clipboard;
 use super::computer_box::{ComputerForm, RemoveCompState, RemoveComputerBox};
+use super::contexts_box::{ContextsBox, Phase as ContextsPhase};
 use super::editor::Editor;
 use super::forms::{ContextsKnown, JumpBox, ProjectForm, TicketForm};
 use super::image_box::{ImageBox, Phase as ImagePhase};
@@ -67,6 +68,7 @@ pub fn acts_on_board(a: &Action) -> bool {
             | Action::ProjectToken
             | Action::ClaudeToken
             | Action::Toolchains
+            | Action::Contexts
             | Action::Search
             | Action::Drag(..)
     )
@@ -86,6 +88,12 @@ pub trait ApiLike {
     async fn contexts(&self) -> Result<Value, ApiErr>;
     /// Write `[contexts.<name>]` into the computer's config.
     async fn add_context(&self, name: &str, template: &str) -> Result<Value, ApiErr>;
+    /// One context: settings, projects using it, the text of its table.
+    async fn context(&self, name: &str) -> Result<Value, ApiErr>;
+    /// Replace the context's table with `text`.
+    async fn save_context(&self, name: &str, text: &str) -> Result<Value, ApiErr>;
+    /// Remove the context's table.
+    async fn remove_context(&self, name: &str) -> Result<Value, ApiErr>;
     async fn refresh_agent_setup(&self, project: &str) -> Result<Vec<Value>, ApiErr>;
     async fn add_comment(&self, id: &str, text: &str) -> Result<(), ApiErr>;
     /// Store the project's GitHub token; the answer lists the tickets queued.
@@ -144,6 +152,15 @@ impl ApiLike for Api {
     }
     async fn add_context(&self, name: &str, template: &str) -> Result<Value, ApiErr> {
         Api::add_context(self, name, template).await
+    }
+    async fn context(&self, name: &str) -> Result<Value, ApiErr> {
+        Api::context(self, name).await
+    }
+    async fn save_context(&self, name: &str, text: &str) -> Result<Value, ApiErr> {
+        Api::save_context(self, name, text).await
+    }
+    async fn remove_context(&self, name: &str) -> Result<Value, ApiErr> {
+        Api::remove_context(self, name).await
     }
     async fn refresh_agent_setup(&self, project: &str) -> Result<Vec<Value>, ApiErr> {
         Api::refresh_agent_setup(self, project).await
@@ -239,6 +256,17 @@ pub enum Overlay {
     Remove(RemoveBox),
     /// The project's toolchains box.
     Toolchains(ToolchainsBox),
+    /// The contexts view.
+    Contexts(ContextsBox),
+    /// A context's save the server refused: like [`Overlay::PlaybookError`], for the table
+    /// of `name` in `computer`'s config.
+    ContextError {
+        computer: String,
+        name: String,
+        text: String,
+        error: String,
+        confirm_discard: bool,
+    },
     /// The box of a project's new sandbox image.
     Image(ImageBox),
     /// The MCP panel.
@@ -368,6 +396,13 @@ pub enum Job {
         project: String,
         text: String,
     },
+    /// `e` in the contexts view: the context's table in the owner's editor, run like
+    /// [`Job::EditPlaybook`]; the save goes to `computer`.
+    EditContext {
+        computer: String,
+        name: String,
+        text: String,
+    },
     /// A request to the board's server that a key asked for. The UI loop runs it in a task
     /// and sends back a [`Msg::Called`]; `gen` is the board's generation when it was asked.
     Call { r#gen: u64, call: Call },
@@ -428,6 +463,27 @@ pub enum Call {
     },
     /// This computer's contexts, for the new project form.
     Contexts,
+    /// The contexts view: the same answer, for the box.
+    ContextsBox,
+    /// A context's table text, for the editor.
+    ContextText {
+        name: String,
+    },
+    /// Sent to `computer` (the context's own), not to the board's: see [`api_for`].
+    SaveContext {
+        computer: String,
+        name: String,
+        text: String,
+    },
+    /// `enter` in the view's add field.
+    AddContext {
+        name: String,
+        template: String,
+    },
+    /// `y` on the view's removal question.
+    RemoveContext {
+        name: String,
+    },
     /// The playbook's text, for the editor.
     PlaybookText {
         project: String,
@@ -482,7 +538,15 @@ pub async fn run_call<A: ApiLike>(api: &A, call: &Call) -> Result<CallOk, ApiErr
             .image_confirm(project, code, answer)
             .await
             .map(CallOk::Value),
-        Call::Contexts => api.contexts().await.map(CallOk::Value),
+        Call::Contexts | Call::ContextsBox => api.contexts().await.map(CallOk::Value),
+        Call::ContextText { name } => api.context(name).await.map(CallOk::Value),
+        Call::SaveContext { name, text, .. } => {
+            api.save_context(name, text).await.map(CallOk::Value)
+        }
+        Call::AddContext { name, template } => {
+            api.add_context(name, template).await.map(CallOk::Value)
+        }
+        Call::RemoveContext { name } => api.remove_context(name).await.map(CallOk::Value),
         Call::PlaybookText { project } => api.playbook(project).await.and_then(as_value),
         Call::SavePlaybook { project, text, .. } => {
             api.save_playbook(project, text).await.and_then(as_value)
@@ -532,6 +596,21 @@ pub fn called(
             app,
             ui,
             (computer, project, text),
+            result,
+            r#gen == app.board_gen,
+            now,
+        );
+    }
+    if let Call::SaveContext {
+        computer,
+        name,
+        text,
+    } = call
+    {
+        return context_saved(
+            app,
+            ui,
+            (computer, name, text),
             result,
             r#gen == app.board_gen,
             now,
@@ -738,8 +817,68 @@ pub fn called(
             Ok(_) => app.set_flash("the playbook could not be read", now),
             Err(e) => app.set_flash(clean(&e.message), now),
         },
+        (Call::ContextsBox, r) => match r {
+            Ok(CallOk::Value(v)) => match ContextsBox::from_value(&v) {
+                Some(b) => match ui.overlay.as_mut() {
+                    // a refresh after a save, an add or a removal
+                    Some(Overlay::Contexts(old)) => old.refresh(b, None),
+                    None => ui.overlay = Some(Overlay::Contexts(b)),
+                    Some(_) => {}
+                },
+                None => app.set_flash("the server's contexts answer was incomplete", now),
+            },
+            Ok(_) => app.set_flash("the server's contexts answer was incomplete", now),
+            Err(e) => app.set_flash(clean(&e.message), now),
+        },
+        (Call::ContextText { name }, r) => match r {
+            Ok(CallOk::Value(v)) if v["editable"] == false => app.set_flash(
+                format!(
+                    "[contexts.{name}] is not its own table in config.toml: edit it there by hand"
+                ),
+                now,
+            ),
+            Ok(CallOk::Value(v)) => match v.get("text").and_then(Value::as_str) {
+                Some(text) => ui.jobs.push(Job::EditContext {
+                    computer: app.computer.clone(),
+                    name,
+                    text: text.to_string(),
+                }),
+                None => app.set_flash("the context could not be read", now),
+            },
+            Ok(_) => app.set_flash("the context could not be read", now),
+            Err(e) => app.set_flash(clean(&e.message), now),
+        },
+        (Call::AddContext { name, .. }, r) => match r {
+            Ok(_) => {
+                if let Some(Overlay::Contexts(b)) = ui.overlay.as_mut() {
+                    b.phase = ContextsPhase::Waiting("reading…".into());
+                }
+                app.set_flash(format!("context {name} added: live at once"), now);
+                ask(app, ui, Call::ContextsBox);
+            }
+            Err(e) => match ui.overlay.as_mut() {
+                Some(Overlay::Contexts(b)) => {
+                    b.phase = ContextsPhase::Viewing;
+                    b.message = Some(clean(&e.message));
+                }
+                _ => app.set_flash(clean(&e.message), now),
+            },
+        },
+        (Call::RemoveContext { name }, r) => match r {
+            Ok(_) => {
+                app.set_flash(format!("context {name} removed"), now);
+                ask(app, ui, Call::ContextsBox);
+            }
+            Err(e) => match ui.overlay.as_mut() {
+                Some(Overlay::Contexts(b)) => {
+                    b.phase = ContextsPhase::Viewing;
+                    b.message = Some(clean(&e.message));
+                }
+                _ => app.set_flash(clean(&e.message), now),
+            },
+        },
         // answered above
-        (Call::SavePlaybook { .. }, _) => {}
+        (Call::SavePlaybook { .. } | Call::SaveContext { .. }, _) => {}
     }
 }
 
@@ -787,6 +926,57 @@ fn playbook_saved(
     } else {
         if current {
             app.set_flash("playbook not saved: it opens when this box closes", now);
+        }
+        ui.pending_playbook = Some(refused);
+    }
+}
+
+/// A context's save came back (see [`playbook_saved`]): a refused one keeps the edited text
+/// in the failed-save box. A saved one refreshes the view when it is open.
+fn context_saved(
+    app: &mut App,
+    ui: &mut Ui,
+    (computer, name, text): (String, String, String),
+    result: Result<CallOk, ApiErr>,
+    current: bool,
+    now: Instant,
+) {
+    let e = match result {
+        Ok(_) => {
+            app.set_flash(
+                format!("context {name} saved: live at once, for the next run"),
+                now,
+            );
+            if current && matches!(ui.overlay, Some(Overlay::Contexts(_))) {
+                ask(app, ui, Call::ContextsBox);
+            }
+            return;
+        }
+        Err(e) => e,
+    };
+    if !current {
+        app.set_flash(
+            format!(
+                "context not saved: {} changed while it was saving",
+                clean(&computer)
+            ),
+            now,
+        );
+    } else if e.status != Some(422) {
+        app.set_flash(clean(&e.message), now);
+    }
+    let refused = Overlay::ContextError {
+        computer,
+        name,
+        text,
+        error: e.message,
+        confirm_discard: false,
+    };
+    if ui.overlay.is_none() {
+        ui.overlay = Some(refused);
+    } else {
+        if current {
+            app.set_flash("context not saved: it opens when this box closes", now);
         }
         ui.pending_playbook = Some(refused);
     }
@@ -1044,6 +1234,7 @@ pub fn run_tmux_job<T: Tmux>(tmux: &T, job: &Job) -> Msg {
         | Job::RemoveProject { .. }
         | Job::OpenLink { .. }
         | Job::EditPlaybook { .. }
+        | Job::EditContext { .. }
         | Job::AddComputer { .. }
         | Job::RemoveComputer { .. }
         | Job::Call { .. }
@@ -1684,6 +1875,7 @@ impl<A: ApiLike> Actor<A> {
                 };
                 ask(app, ui, Call::Toolchains { project: p });
             }
+            Action::Contexts => ask(app, ui, Call::ContextsBox),
             Action::RefreshAgents => {
                 let ticket = selected_id(app);
                 let project = ticket

@@ -16,6 +16,7 @@ export type ActionName =
   | 'RefreshAgents'
   | 'RemoveProject'
   | 'Toolchains'
+  | 'Contexts'
   | 'AddComputer'
   | 'MoveCard'
   | 'Edit'

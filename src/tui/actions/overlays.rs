@@ -3,6 +3,7 @@
 use super::{Actor, ApiLike, Call, Job, Overlay, Ui, ask, open_link, select};
 use crate::tui::claude_token_box::BoxOut;
 use crate::tui::computer_box::{CompOut, CompState, RemoveCompState, RemoveComputerBox};
+use crate::tui::contexts_box::{Out as ContextsOut, Phase as ContextsPhase};
 use crate::tui::editor::EditorOut;
 use crate::tui::forms::{FormOut, JumpCmd, JumpItem, JumpOut};
 use crate::tui::image_box::{Out as ImageOut, Phase as ImagePhase};
@@ -61,6 +62,57 @@ impl<A: ApiLike> Actor<A> {
                     _ => ui.overlay = Some(again(false)),
                 }
             }
+            Overlay::ContextError {
+                computer,
+                name,
+                text,
+                error,
+                confirm_discard,
+            } => {
+                let again = |confirm_discard| Overlay::ContextError {
+                    computer: computer.clone(),
+                    name: name.clone(),
+                    text: text.clone(),
+                    error: error.clone(),
+                    confirm_discard,
+                };
+                if confirm_discard {
+                    match k.code {
+                        KeyCode::Char('y') => {}
+                        _ => ui.overlay = Some(again(false)),
+                    }
+                    return;
+                }
+                match k.code {
+                    KeyCode::Enter | KeyCode::Char('r') => ui.jobs.push(Job::EditContext {
+                        computer,
+                        name,
+                        text,
+                    }),
+                    KeyCode::Char('d') => {}
+                    KeyCode::Esc => ui.overlay = Some(again(true)),
+                    _ => ui.overlay = Some(again(false)),
+                }
+            }
+            Overlay::Contexts(mut b) => match b.key(k) {
+                ContextsOut::None => ui.overlay = Some(Overlay::Contexts(b)),
+                ContextsOut::Close => {}
+                // the box stays under the editor, which the loop runs
+                ContextsOut::Edit(name) => {
+                    ask(app, ui, Call::ContextText { name });
+                    ui.overlay = Some(Overlay::Contexts(b));
+                }
+                ContextsOut::Add { name, template } => {
+                    ask(app, ui, Call::AddContext { name, template });
+                    b.phase = ContextsPhase::Waiting("adding…".into());
+                    ui.overlay = Some(Overlay::Contexts(b));
+                }
+                ContextsOut::Remove(name) => {
+                    ask(app, ui, Call::RemoveContext { name });
+                    b.phase = ContextsPhase::Waiting("removing…".into());
+                    ui.overlay = Some(Overlay::Contexts(b));
+                }
+            },
             Overlay::Reader(mut r) => match r.key(k) {
                 Out::Close => {
                     layout.focus = r.focus;

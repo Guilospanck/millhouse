@@ -346,6 +346,12 @@
       "web": "other",
       "how": "the jump box's remove computer <name>, as in the terminal app; asks first",
       "where": "web/src/lib/RemoveComputer.svelte"
+    },
+    {
+      "action": "Contexts",
+      "web": "other",
+      "how": "the jump box's contexts: the contexts box (e edits a table in a text box, a adds, x removes)",
+      "where": "web/src/lib/ContextsBox.svelte"
     }
   ],
   "web_only_keys": [

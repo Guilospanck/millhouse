@@ -990,6 +990,8 @@ pub fn allowed(method: &Method, segs: &[String]) -> bool {
         (&["tickets", "*", "*", "runs", "*", "*"], "GET"),
         (&["tickets", "*", "*", "attachments"], "POST"),
         (&["tickets", "*", "*", "attachments", "*"], "GET DELETE"),
+        (&["contexts"], "GET POST"),
+        (&["contexts", "*"], "GET PUT DELETE"),
         (&["projects"], "GET POST"),
         (&["projects", "existing"], "POST"),
         (&["projects", "*"], "DELETE"),
@@ -1149,6 +1151,12 @@ mod tests {
         assert!(upstream_path(&Method::GET, "tickets/a/T-1/queue").is_none());
         assert!(upstream_path(&Method::DELETE, "tickets").is_none());
         assert!(upstream_path(&Method::PUT, "projects/a/playbook").is_some());
+        assert!(upstream_path(&Method::GET, "contexts").is_some());
+        assert!(upstream_path(&Method::GET, "contexts/work").is_some());
+        assert!(upstream_path(&Method::PUT, "contexts/work").is_some());
+        assert!(upstream_path(&Method::DELETE, "contexts/work").is_some());
+        assert!(upstream_path(&Method::PUT, "contexts").is_none());
+        assert!(upstream_path(&Method::POST, "contexts/work").is_none());
         assert!(upstream_path(&Method::GET, "projects/a/toolchains").is_some());
         assert!(upstream_path(&Method::PUT, "projects/a/toolchains").is_some());
         assert!(upstream_path(&Method::POST, "projects/a/toolchains").is_none());

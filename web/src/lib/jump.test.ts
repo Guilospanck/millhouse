@@ -27,7 +27,7 @@ describe('commands while the board is off', () => {
     const names = (off: boolean) => commands(ctx({ off })).map((c) => c.name)
     expect(names(false)).toContain('new ticket')
     const off = names(true)
-    for (const gone of ['new ticket', 'new project', 'search', 'claude token']) expect(off).not.toContain(gone)
+    for (const gone of ['new ticket', 'new project', 'search', 'claude token', 'contexts']) expect(off).not.toContain(gone)
     for (const kept of ['keys', 'add computer']) expect(off).toContain(kept)
   })
 })
@@ -47,6 +47,7 @@ describe('commands', () => {
       'move p/T-0001 to done',
       'refresh the claude setup in the sandboxes',
       'search',
+      'contexts',
       'keys',
       'claude token',
       'add computer',
@@ -165,6 +166,9 @@ describe('computers in the jump box', () => {
     expect(r.map((x) => x.line)).toEqual(['add computer', 'remove computer mini', 'remove computer Office Mac'])
     expect(r[1].item).toEqual({ kind: 'removeComputer', name: 'mini' })
     expect(results('add computer', ctx()).map((x) => x.item)).toEqual([{ kind: 'command', act: 'AddComputer' }])
+  })
+  it('contexts opens the contexts box, as in the terminal app', () => {
+    expect(results('contexts', ctx())[0]).toMatchObject({ section: { kind: 'millhouse' }, item: { kind: 'command', act: 'Contexts' } })
   })
   it('claude token opens the Claude token box, as in the terminal app', () => {
     expect(results('claude token', ctx())[0]).toMatchObject({ section: { kind: 'millhouse' }, item: { kind: 'command', act: 'ClaudeToken' } })

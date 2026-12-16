@@ -207,7 +207,11 @@ pub fn check_new_context(name: &str, template: &str) -> Result<String, String> {
     if !CONTEXT_NAMES.contains(&name) {
         return Err(format!("the context is personal or work, not {name:?}"));
     }
-    let t = template.trim();
+    check_template(template.trim())
+}
+
+/// A `repo_url_template` as it is stored: a clone URL with `{project}` once.
+fn check_template(t: &str) -> Result<String, String> {
     if t.is_empty() {
         return Err("repo_url_template is empty".into());
     }
@@ -298,6 +302,303 @@ pub fn add_context(home: &Path, name: &str, template: &str) -> Result<ContextCon
     Ok(ctx)
 }
 
+/// Most bytes the text of one context table may have.
+pub const MAX_CONTEXT_TEXT_BYTES: usize = 16 * 1024;
+
+/// Why a read, edit or removal of one context was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContextEditError {
+    /// This computer has no such context.
+    NotFound(String),
+    /// The text or the request is wrong (nothing was written).
+    Invalid(String),
+    /// Reading or writing the file failed.
+    Io(String),
+}
+
+impl std::fmt::Display for ContextEditError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(m) | Self::Invalid(m) | Self::Io(m) => f.write_str(m),
+        }
+    }
+}
+
+/// `[contexts.<name>]` as millhouse shows a context: every value that is set.
+pub fn render_context(name: &str, c: &ContextConfig) -> String {
+    let q = |s: &str| toml::Value::String(s.to_string()).to_string();
+    let list = |v: &[String]| v.iter().map(|p| q(p)).collect::<Vec<_>>().join(", ");
+    let mut t = format!(
+        "[contexts.{name}]\nrepo_url_template = {}\nimage = {}\nproviders = [{}]\n",
+        q(&c.repo_url_template),
+        q(&c.image),
+        list(&c.providers)
+    );
+    if !c.toolchains.is_empty() {
+        t.push_str(&format!("toolchains = [{}]\n", list(&c.toolchains)));
+    }
+    if let Some(s) = c.stage_max_secs {
+        t.push_str(&format!("stage_max_secs = {s}\n"));
+    }
+    t
+}
+
+/// The keys of a table header line (`[contexts."work"]` is `contexts`, `work`), whether it
+/// is a `[[array]]` header or not; `None` when the line is no header.
+fn header_keys(line: &str) -> Option<Vec<String>> {
+    let t = line.trim_start();
+    if t.starts_with("[[") {
+        return Some(vec![]);
+    }
+    let mut it = t.strip_prefix('[')?.chars().peekable();
+    let mut keys = Vec::new();
+    loop {
+        while it.next_if(|c| *c == ' ' || *c == '\t').is_some() {}
+        let mut key = String::new();
+        match it.peek().copied()? {
+            q @ ('"' | '\'') => {
+                it.next();
+                loop {
+                    match it.next()? {
+                        '\\' if q == '"' => key.push(it.next()?),
+                        c if c == q => break,
+                        c => key.push(c),
+                    }
+                }
+            }
+            _ => {
+                while let Some(c) =
+                    it.next_if(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                {
+                    key.push(c);
+                }
+                if key.is_empty() {
+                    return None;
+                }
+            }
+        }
+        keys.push(key);
+        while it.next_if(|c| *c == ' ' || *c == '\t').is_some() {}
+        match it.next()? {
+            '.' => continue,
+            ']' => break,
+            _ => return None,
+        }
+    }
+    let rest: String = it.collect();
+    let rest = rest.trim();
+    (rest.is_empty() || rest.starts_with('#')).then_some(keys)
+}
+
+/// The lines (`start..end`) of the `[contexts.<name>]` table: its header to the line before
+/// the next header, without the blank and comment lines that end the stretch (those belong
+/// to whatever follows).
+fn context_span(lines: &[&str], name: &str) -> Option<(usize, usize)> {
+    let is_mine = |l: &str| header_keys(l).is_some_and(|k| k == ["contexts", name]);
+    let start = lines.iter().position(|l| is_mine(l))?;
+    let mut end = lines[start + 1..]
+        .iter()
+        .position(|l| header_keys(l).is_some())
+        .map_or(lines.len(), |i| start + 1 + i);
+    while end > start + 1 && {
+        let t = lines[end - 1].trim();
+        t.is_empty() || t.starts_with('#')
+    } {
+        end -= 1;
+    }
+    Some((start, end))
+}
+
+fn read_config_text(home: &Path) -> Result<(PathBuf, String), ContextEditError> {
+    let path = home.join(CONFIG_FILE);
+    let text = fs::read_to_string(&path)
+        .map_err(|e| ContextEditError::Io(format!("{}: {e}", path.display())))?;
+    Ok((path, text))
+}
+
+/// The text of `[contexts.<name>]` in `<home>/config.toml`, exactly as the file has it, and
+/// whether an edit can replace it. A context the file does not write as its own table (the
+/// implied `personal` of a file with no `contexts`, or one written inline) is shown
+/// rendered; only the implied `personal` can be edited (the table is then appended).
+pub fn context_text(home: &Path, name: &str) -> Result<(String, bool), ContextEditError> {
+    let (path, old) = read_config_text(home)?;
+    let cfg: Config = toml::from_str(&old)
+        .map_err(|e| ContextEditError::Io(format!("{}: {e}", path.display())))?;
+    let Some(c) = cfg.contexts.get(name) else {
+        return Err(ContextEditError::NotFound(format!(
+            "this computer's config has no [contexts.{name}]"
+        )));
+    };
+    let lines: Vec<&str> = old.split_inclusive('\n').collect();
+    if let Some((s, e)) = context_span(&lines, name) {
+        return Ok((lines[s..e].concat().trim_end().to_string() + "\n", true));
+    }
+    let implied = name == "personal"
+        && toml::from_str::<toml::Table>(&old).is_ok_and(|t| !t.contains_key("contexts"));
+    Ok((render_context(name, c), implied))
+}
+
+/// Checks the text of one context table: it is `[contexts.<name>]` alone (not renamed, no
+/// other table) and every value is one the runner can use. The same rules as adding.
+pub fn check_context_text(name: &str, text: &str) -> Result<ContextConfig, String> {
+    let want = format!("[contexts.{name}]");
+    if text.len() > MAX_CONTEXT_TEXT_BYTES {
+        return Err(format!("the text is over {MAX_CONTEXT_TEXT_BYTES} bytes"));
+    }
+    let mut t: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
+    let Some(toml::Value::Table(mut ctxs)) = t.remove("contexts") else {
+        return Err(format!("the text needs its {want} header"));
+    };
+    if let Some(k) = t.keys().next() {
+        return Err(format!(
+            "only {want} belongs in this text: {k:?} is outside it (edit config.toml by hand for other settings)"
+        ));
+    }
+    if let Some(k) = ctxs.keys().find(|k| *k != name) {
+        return Err(format!(
+            "the table is {want}: it cannot be renamed or joined by [contexts.{k}]"
+        ));
+    }
+    let Some(toml::Value::Table(mut table)) = ctxs.remove(name) else {
+        return Err(format!("the text needs its {want} header"));
+    };
+    // the retired key is ignored when the file is read, so it is not an error here
+    table.remove("token_env_var");
+    let c: ContextConfig = toml::Value::Table(table)
+        .try_into()
+        .map_err(|e: toml::de::Error| e.to_string())?;
+    check_template(&c.repo_url_template)?;
+    let word = |what: &str, v: &str| -> Result<(), String> {
+        if v.trim().is_empty() || v != v.trim() || v.chars().any(char::is_control) {
+            return Err(format!(
+                "{what} {v:?} is empty, has spaces around it or a control character"
+            ));
+        }
+        Ok(())
+    };
+    word("image", &c.image)?;
+    if c.providers.is_empty() || c.providers.len() > 32 {
+        return Err("providers lists 1 to 32 providers".into());
+    }
+    for p in &c.providers {
+        word("provider", p)?;
+    }
+    if c.toolchains.len() > 64 {
+        return Err("toolchains lists at most 64 groups".into());
+    }
+    for g in &c.toolchains {
+        word("toolchains entry", g)?;
+    }
+    if c.stage_max_secs == Some(0) {
+        return Err("stage_max_secs must be at least 1 second".into());
+    }
+    Ok(c)
+}
+
+/// `old` and `new` are the same file except for `[contexts.<name>]`, which is `want` in
+/// `new` (absent when `None`).
+fn same_but_context(
+    old: &str,
+    new: &str,
+    name: &str,
+    want: Option<&ContextConfig>,
+) -> Result<(), String> {
+    let strip = |text: &str| -> Result<(toml::Table, Option<toml::Value>), String> {
+        let mut t: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
+        drop_token_env_var(&mut t);
+        let mine = match t.get_mut("contexts") {
+            Some(toml::Value::Table(c)) => c.remove(name),
+            _ => None,
+        };
+        // a file that only gains or loses its one table has no `contexts` left to compare
+        if matches!(t.get("contexts"), Some(toml::Value::Table(c)) if c.is_empty()) {
+            t.remove("contexts");
+        }
+        Ok((t, mine))
+    };
+    let (a, _) = strip(old)?;
+    let (b, mine) = strip(new)?;
+    let got = mine.and_then(|v| v.try_into::<ContextConfig>().ok());
+    if a != b || got.as_ref() != want {
+        return Err("the file would not read back as only that table changed".into());
+    }
+    Ok(())
+}
+
+/// Replaces `[contexts.<name>]` in `<home>/config.toml` with `text`: only that table's lines
+/// change (every other line and comment stays), the whole result is read back to prove it,
+/// and the file is written through a temp file and a rename.
+pub fn edit_context(
+    home: &Path,
+    name: &str,
+    text: &str,
+) -> Result<ContextConfig, ContextEditError> {
+    let new = check_context_text(name, text).map_err(ContextEditError::Invalid)?;
+    let (path, old) = read_config_text(home)?;
+    let (_, editable) = context_text(home, name)?;
+    if !editable {
+        return Err(ContextEditError::Invalid(format!(
+            "[contexts.{name}] is not written as its own table in {}: edit it there by hand",
+            path.display()
+        )));
+    }
+    let lines: Vec<&str> = old.split_inclusive('\n').collect();
+    let table = text.trim_end().to_string() + "\n";
+    let mut out = String::new();
+    match context_span(&lines, name) {
+        Some((s, e)) => {
+            out.push_str(&lines[..s].concat());
+            out.push_str(&table);
+            out.push_str(&lines[e..].concat());
+        }
+        None => {
+            out.push_str(&old);
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push('\n');
+            out.push_str(&table);
+        }
+    }
+    same_but_context(&old, &out, name, Some(&new))
+        .map_err(|e| ContextEditError::Invalid(format!("{}: {e}", path.display())))?;
+    write_file_atomic(&path, &out)
+        .map_err(|e| ContextEditError::Io(format!("{}: {e}", path.display())))?;
+    Ok(new)
+}
+
+/// Removes `[contexts.<name>]` from `<home>/config.toml` (the rest of the file stays). The
+/// last context stays: a file with no contexts brings `personal` back.
+pub fn remove_context_table(home: &Path, name: &str) -> Result<(), ContextEditError> {
+    let (path, old) = read_config_text(home)?;
+    let (_, editable) = context_text(home, name)?;
+    let cfg: Config = toml::from_str(&old)
+        .map_err(|e| ContextEditError::Io(format!("{}: {e}", path.display())))?;
+    let lines: Vec<&str> = old.split_inclusive('\n').collect();
+    let span = context_span(&lines, name).filter(|_| editable);
+    let Some((mut s, e)) = span else {
+        return Err(ContextEditError::Invalid(format!(
+            "[contexts.{name}] is not written as its own table in {}: remove it there by hand",
+            path.display()
+        )));
+    };
+    if cfg.contexts.len() < 2 {
+        return Err(ContextEditError::Invalid(
+            "this is the only context: add another before removing it".into(),
+        ));
+    }
+    // one blank line between the neighbours stays, not two
+    if s > 0 && lines[s - 1].trim().is_empty() && lines.get(e).is_none_or(|l| l.trim().is_empty()) {
+        s -= 1;
+    }
+    let out = format!("{}{}", lines[..s].concat(), lines[e..].concat());
+    same_but_context(&old, &out, name, None)
+        .map_err(|e| ContextEditError::Invalid(format!("{}: {e}", path.display())))?;
+    write_file_atomic(&path, &out)
+        .map_err(|e| ContextEditError::Io(format!("{}: {e}", path.display())))?;
+    Ok(())
+}
+
 /// Writes `text` to `path` through a temp file in the same folder and a rename, keeping the
 /// file's mode (owner-only for a new one).
 fn write_file_atomic(path: &Path, text: &str) -> io::Result<()> {
@@ -350,6 +651,12 @@ impl LiveContexts {
             .keys()
             .cloned()
             .collect()
+    }
+    pub fn remove(&self, name: &str) {
+        self.0
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(name);
     }
     pub fn insert(&self, name: &str, c: ContextConfig) {
         self.0
@@ -925,6 +1232,222 @@ mod tests {
         let c = add_context(d.path(), "work", t).unwrap();
         assert_eq!(Config::load(d.path()).unwrap().contexts["work"], c);
         assert_eq!(c.repo_url_template, t);
+    }
+
+    const EDIT_CFG: &str = "# my notes\ntickets_dir = \"/t\"  # here\nport = 9000\n\n# the home one\n[contexts.personal]\nrepo_url_template = \"https://github.com/me/{project}.git\"  # mine\n# a note\n\n# the job\n[contexts.work]\nrepo_url_template = \"https://github.com/acme/{project}.git\"\nproviders = [\"claude-code\"]\n# keep me\nimage = \"claude-code:latest\"\n\n[osh]\n# osh note\n";
+
+    fn edit_home(text: &str) -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("config.toml"), text).unwrap();
+        std::fs::set_permissions(
+            d.path().join("config.toml"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        d
+    }
+
+    #[test]
+    fn context_text_is_the_table_as_the_file_has_it() {
+        let d = edit_home(EDIT_CFG);
+        let (t, ok) = context_text(d.path(), "work").unwrap();
+        assert!(ok);
+        assert_eq!(
+            t,
+            "[contexts.work]\nrepo_url_template = \"https://github.com/acme/{project}.git\"\nproviders = [\"claude-code\"]\n# keep me\nimage = \"claude-code:latest\"\n"
+        );
+        // the comment under personal belongs to what follows, not to the table
+        let (t, _) = context_text(d.path(), "personal").unwrap();
+        assert_eq!(
+            t,
+            "[contexts.personal]\nrepo_url_template = \"https://github.com/me/{project}.git\"  # mine\n"
+        );
+        assert!(matches!(
+            context_text(d.path(), "nope"),
+            Err(ContextEditError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn edit_context_replaces_only_that_table() {
+        let d = edit_home(EDIT_CFG);
+        let new = "[contexts.work]\n# now ssh\nrepo_url_template = \"git@github.com:acme/{project}.git\"\nimage = \"my:img\"\nproviders = [\"claude-code\", \"x\"]\ntoolchains = [\"go\"]\nstage_max_secs = 900\n";
+        let c = edit_context(d.path(), "work", new).unwrap();
+        assert_eq!(c.stage_max_secs, Some(900));
+        assert_eq!(c.toolchains, ["go"]);
+        let text = std::fs::read_to_string(d.path().join("config.toml")).unwrap();
+        let head = EDIT_CFG.split("[contexts.work]").next().unwrap();
+        assert!(text.starts_with(head), "{text}");
+        assert!(text.ends_with("\n[osh]\n# osh note\n"), "{text}");
+        assert!(text.contains(new), "{text}");
+        assert!(!text.contains("keep me"));
+        let cfg = Config::load(d.path()).unwrap();
+        assert_eq!(cfg.contexts["work"], c);
+        assert_eq!(cfg.port, 9000);
+        assert_eq!(
+            cfg.contexts["personal"].repo_url_template,
+            "https://github.com/me/{project}.git"
+        );
+        let mode = std::fs::metadata(d.path().join("config.toml"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn edit_context_refuses_renames_other_tables_and_bad_values() {
+        let d = edit_home(EDIT_CFG);
+        let ok = "https://github.com/a/{project}.git";
+        let head = "[contexts.work]\n";
+        for (text, want) in [
+            (
+                format!("[contexts.home]\nrepo_url_template = \"{ok}\"\n"),
+                "cannot be renamed",
+            ),
+            (
+                format!(
+                    "{head}repo_url_template = \"{ok}\"\n[contexts.personal]\nrepo_url_template = \"{ok}\"\n"
+                ),
+                "cannot be renamed or joined",
+            ),
+            (
+                format!("{head}repo_url_template = \"{ok}\"\n[osh]\n"),
+                "outside it",
+            ),
+            (
+                format!("port = 1\n{head}repo_url_template = \"{ok}\"\n"),
+                "outside it",
+            ),
+            (format!("repo_url_template = \"{ok}\"\n"), "header"),
+            (format!("{head}repo_url_template = \"nope\"\n"), "{project}"),
+            (
+                format!("{head}repo_url_template = \"{ok}\"\nimage = 3\n"),
+                "image",
+            ),
+            (
+                format!("{head}repo_url_template = \"{ok}\"\nproviders = \"claude-code\"\n"),
+                "providers",
+            ),
+            (
+                format!("{head}repo_url_template = \"{ok}\"\nproviders = []\n"),
+                "providers",
+            ),
+            (
+                format!("{head}repo_url_template = \"{ok}\"\ntoolchains = [1]\n"),
+                "toolchains",
+            ),
+            (
+                format!("{head}repo_url_template = \"{ok}\"\nstage_max_secs = \"9\"\n"),
+                "stage_max_secs",
+            ),
+            (
+                format!("{head}repo_url_template = \"{ok}\"\nstage_max_secs = -1\n"),
+                "stage_max_secs",
+            ),
+            (
+                format!("{head}repo_url_template = \"{ok}\"\nstage_max_secs = 0\n"),
+                "at least 1",
+            ),
+            (
+                format!("{head}repo_url_template = \"{ok}\"\nimage = \"a b \"\n"),
+                "image",
+            ),
+            (
+                format!("{head}repo_url_template = \"{ok}\"\nflavour = 1\n"),
+                "flavour",
+            ),
+            (
+                format!("{head}repo_url_template = \"{ok}\" oops\n"),
+                "expected",
+            ),
+            (
+                format!("{head}repo_url_template = \"{ok}\"\n{}", "#".repeat(20_000)),
+                "bytes",
+            ),
+        ] {
+            let e = edit_context(d.path(), "work", &text).unwrap_err();
+            assert!(
+                matches!(&e, ContextEditError::Invalid(m) if m.contains(want)),
+                "{text}: {e:?}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("config.toml")).unwrap(),
+            EDIT_CFG
+        );
+        assert!(matches!(
+            edit_context(
+                d.path(),
+                "work2",
+                &format!("[contexts.work2]\nrepo_url_template = \"{ok}\"\n")
+            ),
+            Err(ContextEditError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn edit_context_gives_the_implied_personal_a_table_and_refuses_inline_ones() {
+        let d = edit_home("# c\ntickets_dir = \"/t\"");
+        let (t, ok) = context_text(d.path(), "personal").unwrap();
+        assert!(ok && t.starts_with("[contexts.personal]\n"), "{t}");
+        let new = t.replace("image = \"claude-code:latest\"", "image = \"mine:1\"");
+        edit_context(d.path(), "personal", &new).unwrap();
+        let text = std::fs::read_to_string(d.path().join("config.toml")).unwrap();
+        assert!(text.starts_with("# c\ntickets_dir = \"/t\"\n"), "{text}");
+        assert_eq!(
+            Config::load(d.path()).unwrap().contexts["personal"].image,
+            "mine:1"
+        );
+
+        let inline = "tickets_dir = \"/t\"\n[contexts]\nwork = { repo_url_template = \"https://github.com/a/{project}.git\" }\n";
+        let d = edit_home(inline);
+        let (_, ok) = context_text(d.path(), "work").unwrap();
+        assert!(!ok);
+        let e = edit_context(
+            d.path(),
+            "work",
+            "[contexts.work]\nrepo_url_template = \"https://github.com/b/{project}.git\"\n",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&e, ContextEditError::Invalid(m) if m.contains("by hand")),
+            "{e:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("config.toml")).unwrap(),
+            inline
+        );
+    }
+
+    #[test]
+    fn remove_context_table_drops_only_that_table() {
+        let d = edit_home(EDIT_CFG);
+        remove_context_table(d.path(), "work").unwrap();
+        let text = std::fs::read_to_string(d.path().join("config.toml")).unwrap();
+        assert!(
+            !text.contains("contexts.work") && !text.contains("keep me"),
+            "{text}"
+        );
+        assert!(
+            text.contains("# the job\n") && text.contains("[osh]\n# osh note\n"),
+            "{text}"
+        );
+        assert!(text.starts_with("# my notes\n"), "{text}");
+        let cfg = Config::load(d.path()).unwrap();
+        assert_eq!(cfg.contexts.keys().collect::<Vec<_>>(), ["personal"]);
+        // the last one stays
+        let e = remove_context_table(d.path(), "personal").unwrap_err();
+        assert!(
+            matches!(&e, ContextEditError::Invalid(m) if m.contains("only context")),
+            "{e:?}"
+        );
+        assert!(matches!(
+            remove_context_table(d.path(), "work"),
+            Err(ContextEditError::NotFound(_))
+        ));
     }
 
     #[test]

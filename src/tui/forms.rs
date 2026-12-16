@@ -589,6 +589,7 @@ pub enum JumpAct {
     TokenDialog,
     ProjectToken,
     Toolchains,
+    Contexts,
     RefreshAgents,
     Search,
     Keys,
@@ -618,6 +619,7 @@ impl JumpAct {
             JumpAct::TokenDialog => Action::TokenDialog,
             JumpAct::ProjectToken => Action::ProjectToken,
             JumpAct::Toolchains => Action::Toolchains,
+            JumpAct::Contexts => Action::Contexts,
             JumpAct::RefreshAgents => Action::RefreshAgents,
             JumpAct::Search => Action::Search,
             JumpAct::Keys => Action::Keys,
@@ -918,6 +920,12 @@ pub fn commands(app: &App, layout: &Layout) -> Vec<(Section, String, JumpCmd)> {
         );
     }
     act(&mut v, Section::GoTo, "search".into(), JumpAct::Search);
+    act(
+        &mut v,
+        Section::Millhouse,
+        "contexts".into(),
+        JumpAct::Contexts,
+    );
     act(&mut v, Section::Millhouse, "keys".into(), JumpAct::Keys);
     v.push((
         Section::Millhouse,
