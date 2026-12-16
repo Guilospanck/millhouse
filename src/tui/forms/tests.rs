@@ -738,3 +738,13 @@ fn project_form_skips_visibility_while_a_repository_is_given() {
     f.key(code(KeyCode::Tab));
     assert_eq!(f.focus, ProjectField::Toolchains);
 }
+
+#[test]
+fn new_ticket_starts_on_the_shown_or_the_only_project() {
+    let f = TicketForm::new_ticket(vec!["a".into()], None);
+    assert_eq!(f.project, "a");
+    let f = TicketForm::new_ticket(vec!["a".into(), "b".into()], None);
+    assert_eq!(f.project, "");
+    let f = TicketForm::new_ticket(vec!["a".into(), "b".into()], Some("b"));
+    assert_eq!(f.project, "b");
+}

@@ -140,7 +140,12 @@ impl TicketForm {
             sending: false,
             sent: 0,
             title: String::new(),
-            project: project.unwrap_or_default().to_string(),
+            // the project the board shows, else the only one there is
+            project: match (project, projects.as_slice()) {
+                (Some(p), _) => p.to_string(),
+                (None, [only]) => only.clone(),
+                _ => String::new(),
+            },
             tags: String::new(),
             desc: Editor::new(),
             priority: Priority::default(),

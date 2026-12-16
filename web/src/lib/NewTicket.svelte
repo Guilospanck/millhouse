@@ -1,5 +1,6 @@
 <script lang="ts">
   import Cycle from './Cycle.svelte'
+  import { untrack } from 'svelte'
   const PRIORITIES = ['urgent', 'high', 'normal', 'low'] as const
   /** Where the ticket runs, as the terminal app's form says (`COMPUTER_NOTE`). */
   const COMPUTER_NOTE = 'this computer / any free'
@@ -25,12 +26,15 @@
     oncreated,
     oncancel,
     projects = [],
+    project: initialProject = '',
     onnewproject,
     escapeEnabled = true,
   }: {
     oncreated: (t: Ticket) => void
     oncancel: () => void
     projects?: ProjectEntry[]
+    /** The project to start on. */
+    project?: string
     /** The `+ new project` row of the picker: open the new-project form with this name. */
     onnewproject?: (name: string) => void
     /** False while a layer on top (the new-project form) owns Escape. */
@@ -38,7 +42,7 @@
   } = $props()
 
   let title = $state('')
-  let project = $state('')
+  let project = $state(untrack(() => initialProject))
   let tags = $state('')
   let priority = $state<Priority>('normal')
   let description = $state('')
@@ -47,7 +51,7 @@
   let error = $state<string | null>(null)
 
   const dirty = $derived(
-    title !== '' || project !== '' || tags !== '' || description !== '' || priority !== 'normal',
+    title !== '' || project !== untrack(() => initialProject) || tags !== '' || description !== '' || priority !== 'normal',
   )
   const cancel = () => {
     if (confirmDiscard(dirty)) oncancel()

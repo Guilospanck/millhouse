@@ -37,7 +37,7 @@
   import Agents from './lib/Agents.svelte'
   import { confirmDiscard, groupByStatus, safePrUrl } from './lib/board'
   import { latestWins } from './lib/latest'
-  import { contextOf, filterByProject } from './lib/projects'
+  import { contextOf, defaultProject, filterByProject } from './lib/projects'
   import { dialogFocus, giveFocus, onGiveBack, restoringFocus } from './lib/dialog-focus'
   import JumpBox from './lib/JumpBox.svelte'
   import KeysOverlay from './lib/KeysOverlay.svelte'
@@ -1629,6 +1629,7 @@
 {#if creating}
   <NewTicket
     {projects}
+    project={defaultProject(projects.map((p) => p.name), projectFilter)}
     onnewproject={(name) => {
       newProjectName = name
       creatingProject = true

@@ -23,6 +23,12 @@ export function unknownProject(name: string, names: string[]): string | null {
   return `no project named "${n}"; add it first`
 }
 
+/** The project a new ticket starts on: the one the board shows, else the only one there is (as the terminal app's form). */
+export function defaultProject(names: string[], filter: string | null): string {
+  if (filter) return filter
+  return names.length === 1 ? names[0] : ''
+}
+
 export function newProjectBody(f: {
   name: string
   context: Context

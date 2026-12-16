@@ -114,3 +114,13 @@ describe('contexts in the new project form', () => {
     expect(templateError('ftp://x/{project}')).toContain('clone URL')
   })
 })
+
+import { defaultProject } from './projects'
+describe('defaultProject', () => {
+  it('starts on the shown project, else the only one, else empty', () => {
+    expect(defaultProject(['a', 'b'], 'b')).toBe('b')
+    expect(defaultProject(['a'], null)).toBe('a')
+    expect(defaultProject(['a', 'b'], null)).toBe('')
+    expect(defaultProject([], null)).toBe('')
+  })
+})
