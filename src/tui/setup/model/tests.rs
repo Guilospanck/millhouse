@@ -373,7 +373,9 @@ fn hints_follow_the_screen() {
             ("?", "keys")
         ]
     );
-    let g = on_token_step();
+    let mut g = on_token_step();
+    assert_eq!(keys(&g), [("esc", "back")]);
+    g.token.paste("sk-ant-oat01-abc");
     assert_eq!(
         keys(&g),
         [("enter", "store"), ("backspace", "clear"), ("esc", "back")]

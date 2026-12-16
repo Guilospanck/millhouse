@@ -930,24 +930,21 @@ fn not_registered(why: Option<&str>, w: usize, out: &mut Vec<Line<'static>>) {
 /// The token step: numbered steps and the masked field. The field is drawn by its length
 /// only.
 fn token(g: &Guided, w: usize, out: &mut Vec<Line<'static>>) {
-    let numbered = |n: &str, rest: &str| {
-        let mut spans = vec![sp(format!("{n}  "), faint())];
-        spans.extend(coded(rest, bright()));
-        ind(spans)
-    };
-    out.push(numbered(
-        "1",
-        "press y: claude setup-token runs in a pane here",
-    ));
-    out.push(numbered(
-        "2",
-        "sign in in the browser page it opens (no browser: it prints a link)",
-    ));
-    out.push(numbered(
-        "3",
-        "copy the token it prints (it starts with sk-ant-oat01-)",
-    ));
-    out.push(numbered("4", "paste it below"));
+    // each step wraps under its own text
+    for (n, rest) in [
+        ("1", "press y: claude setup-token runs in a pane here"),
+        (
+            "2",
+            "sign in in the browser page it opens (no browser: it prints a link)",
+        ),
+        (
+            "3",
+            "copy the token it prints (it starts with sk-ant-oat01-)",
+        ),
+        ("4", "paste it below"),
+    ] {
+        labelled(n, rest, bright(), w, out);
+    }
     out.push(blank());
     token_field(g, w, out);
 }

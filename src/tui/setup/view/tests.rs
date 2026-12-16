@@ -525,3 +525,19 @@ fn the_token_hint_offers_enter_only_once_a_token_is_pasted() {
     assert!(all(&b).contains("enter stores"));
     assert!(g.hint().1.iter().any(|(k, _)| *k == "enter"));
 }
+
+#[test]
+fn the_token_steps_wrap_instead_of_being_cut() {
+    let mut g = guided(&first(4));
+    g.views.insert(
+        StepId::ClaudeAgents,
+        StepView::NeedsYou(NeedsYou::ClaudeToken),
+    );
+    for w in [60u16, 80] {
+        let (b, _) = render(&g, w, 30);
+        let all: String = (0..30).map(|y| row(&b, y)).collect::<Vec<_>>().join("\n");
+        for last in ["prints a link)", "sk-ant-oat01-)"] {
+            assert!(all.contains(last), "{w}: {last}\n{all}");
+        }
+    }
+}
