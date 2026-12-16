@@ -541,3 +541,29 @@ fn the_token_steps_wrap_instead_of_being_cut() {
         }
     }
 }
+
+#[test]
+fn hand_broken_step_text_flows_when_the_screen_is_narrow() {
+    let mut g = guided(&first(1));
+    g.current = Row::Step(StepId::OshMcp);
+    g.shown = g.current;
+    let (b, _) = render(&g, 60, 22);
+    let t: String = (0..22).map(|y| row(&b, y)).collect::<Vec<_>>().join("\n");
+    // no line is left short before the next begins
+    assert!(!t.contains("Setup starts it  "), "{t}");
+    assert!(t.contains("osh-token (mode 600)."), "{t}");
+}
+
+#[test]
+fn the_which_line_continuation_wraps_at_60_columns() {
+    let mut g = guided(&first(1));
+    g.current = Row::Step(StepId::ConnectClaude);
+    g.shown = g.current;
+    g.views.insert(
+        StepId::ConnectClaude,
+        StepView::NeedsYou(NeedsYou::NotConnected { why: None }),
+    );
+    let (b, _) = render(&g, 60, 24);
+    let t: String = (0..24).map(|y| row(&b, y)).collect::<Vec<_>>().join("\n");
+    assert!(t.contains("never the token itself."), "{t}");
+}

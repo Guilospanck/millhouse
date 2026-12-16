@@ -724,18 +724,45 @@ fn working(g: &Guided) -> Line<'static> {
     ])
 }
 
-/// The step's fixed text: paragraphs wrapped, `runs`/`which` lines coloured.
+/// The step's fixed text: paragraphs wrapped, `runs`/`which` lines coloured. The text is
+/// broken by hand for a wide screen; when a line of such a block does not fit, the block
+/// flows as one paragraph instead.
 fn copy(g: &Guided, s: StepId, w: usize, out: &mut Vec<Line<'static>>) {
-    for p in intro(g, s) {
+    let plain = |p: &str| {
+        !p.is_empty()
+            && !p.starts_with("runs  ")
+            && !p.starts_with("which  ")
+            && !p.starts_with("       ")
+    };
+    let all = intro(g, s);
+    let mut i = 0;
+    while i < all.len() {
+        let p = &all[i];
         if let Some(cmd) = p.strip_prefix("runs  ") {
             out.push(ind(vec![sp("runs  ", faint()), sp(cmd, fg(theme::CODE))]));
         } else if let Some(cmd) = p.strip_prefix("which  ") {
             out.push(ind(vec![sp("which  ", faint()), sp(cmd, fg(theme::CODE))]));
         } else if p.starts_with("       ") {
-            out.push(ind(vec![sp(p, bright())]));
+            // a continuation of the `which` line: wrapped under its text
+            for l in theme::wrap(p.trim_start(), w.saturating_sub(7).max(1)) {
+                out.push(ind(vec![sp(format!("       {l}"), bright())]));
+            }
+        } else if plain(p) {
+            let end = (i..all.len()).find(|&j| !plain(&all[j])).unwrap_or(all.len());
+            let block = &all[i..end];
+            if block.iter().any(|l| l.chars().count() > w) {
+                para(&block.join(" "), w, out);
+            } else {
+                for l in block {
+                    para(l, w, out);
+                }
+            }
+            i = end;
+            continue;
         } else {
-            para(&p, w, out);
+            para(p, w, out);
         }
+        i += 1;
     }
 }
 
