@@ -1644,7 +1644,9 @@ impl<A: ApiLike> Actor<A> {
                 ui.overlay = Some(Overlay::RemoveComputer(RemoveComputerBox::new(&name)))
             }
             Action::NewProject => {
-                ui.overlay = Some(Overlay::Project(ProjectForm::new()));
+                ui.overlay = Some(Overlay::Project(ProjectForm::in_context(
+                    app.project.as_deref().and_then(|p| app.project_context(p)),
+                )));
                 ask(app, ui, Call::Contexts);
             }
             Action::RemoveProject => {

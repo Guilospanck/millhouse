@@ -16,6 +16,12 @@ pub fn template_help(context: &str, config_path: &str) -> String {
     )
 }
 
+/// The grey line under the toolchains field of the new project form (the web form's is the same).
+pub const TOOLCHAINS_HELP: &str = "toolchains: go, zig, node, python, rust, c (separate them with commas or spaces); empty detects them for an existing repository";
+
+/// Why the visibility line is not shown while a repository is given.
+pub const VISIBILITY_NOTE: &str = "visibility applies only to a new repository";
+
 /// The grey, not-sent computer line of the new ticket form.
 pub const COMPUTER_NOTE: &str = "this computer / any free";
 
@@ -95,11 +101,10 @@ pub fn priority_name(p: Priority) -> &'static str {
     }
 }
 
-pub fn context_name(c: Option<Context>) -> &'static str {
+pub fn context_name(c: Context) -> &'static str {
     match c {
-        Some(Context::Personal) => "personal",
-        Some(Context::Work) => "work",
-        None => "none",
+        Context::Personal => "personal",
+        Context::Work => "work",
     }
 }
 
@@ -358,7 +363,7 @@ const PROJECT_FIELDS: [ProjectField; 7] = [
 pub struct ProjectForm {
     pub error: Option<String>,
     pub name: String,
-    pub context: Option<Context>,
+    pub context: Context,
     pub description: String,
     pub repo_url: String,
     pub public: bool,
@@ -402,11 +407,19 @@ impl Default for ProjectForm {
 }
 
 impl ProjectForm {
+    /// The form for a user who came from a project of `context` (that one is the default).
+    pub fn in_context(context: Option<Context>) -> ProjectForm {
+        ProjectForm {
+            context: context.unwrap_or(Context::Personal),
+            ..ProjectForm::new()
+        }
+    }
+
     pub fn new() -> ProjectForm {
         ProjectForm {
             error: None,
             name: String::new(),
-            context: None,
+            context: Context::Personal,
             description: String::new(),
             repo_url: String::new(),
             public: false,
@@ -426,10 +439,9 @@ impl ProjectForm {
     /// Whether the picked context is one this computer's config does not have, so the form
     /// asks for its clone URL and the server writes the table.
     pub fn needs_template(&self) -> bool {
-        match (&self.known, self.context) {
-            (Some(k), Some(c)) => !k.contexts.iter().any(|n| n == context_name(Some(c))),
-            _ => false,
-        }
+        self.known
+            .as_ref()
+            .is_some_and(|k| !k.contexts.iter().any(|n| n == context_name(self.context)))
     }
 
     fn prefill_template(&mut self) {
@@ -447,6 +459,7 @@ impl ProjectForm {
             .iter()
             .copied()
             .filter(|f| *f != ProjectField::Template || self.needs_template())
+            .filter(|f| *f != ProjectField::Visibility || !self.adds_existing())
             .collect()
     }
 
@@ -494,11 +507,7 @@ impl ProjectForm {
                 }
                 ProjectField::Context => {
                     if let Some(fw) = is_cycle_key(k) {
-                        self.context = cycle(
-                            &[None, Some(Context::Personal), Some(Context::Work)],
-                            self.context,
-                            fw,
-                        );
+                        self.context = cycle(&[Context::Personal, Context::Work], self.context, fw);
                         self.prefill_template();
                     }
                 }
@@ -518,10 +527,7 @@ impl ProjectForm {
         if name.is_empty() {
             return Err("the name is empty".into());
         }
-        let context = self
-            .context
-            .ok_or_else(|| "pick a context (left/right on the context line)".to_string())?;
-        let context = context_name(Some(context));
+        let context = context_name(self.context);
         if let Some((n, t)) = self.new_context() {
             crate::config::check_new_context(&n, &t)?;
         }

@@ -67,14 +67,21 @@ export function projectMarks(c: StatusCounts): ProjectMark[] {
   return all.filter((m) => m.n > 0)
 }
 
+/** The grey line under the toolchains field (the terminal app's `TOOLCHAINS_HELP`). */
+export const TOOLCHAINS_HELP =
+  'toolchains: go, zig, node, python, rust, c (separate them with commas or spaces); empty detects them for an existing repository'
+
+/** Shown instead of the visibility field while a repository is given (the terminal app's `VISIBILITY_NOTE`). */
+export const VISIBILITY_NOTE = 'visibility applies only to a new repository'
+
 /** The grey line under the clone URL of a context the config lacks (as the terminal app's `template_help`). */
 export function templateHelp(context: string, configPath: string): string {
   return `${context} is not in this computer's config: saving adds [contexts.${context}] to ${configPath}`
 }
 
 /** Whether the picked context is one this computer's config does not have, so the form asks for a clone URL. */
-export function needsTemplate(info: ContextsInfo | null, context: Context | ''): boolean {
-  return info !== null && context !== '' && !info.contexts.includes(context)
+export function needsTemplate(info: ContextsInfo | null, context: Context): boolean {
+  return info !== null && !info.contexts.includes(context)
 }
 
 /** Why `t` cannot be a context's `repo_url_template` (the server's checks, as `check_new_context`); `null` when it can. */

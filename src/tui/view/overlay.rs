@@ -8,8 +8,8 @@ use crate::tui::computer_box::{
 };
 use crate::tui::editor::{Editor, Mode};
 use crate::tui::forms::{
-    COMPUTER_NOTE, JumpBox, JumpItem, JumpRow, ProjectField, ProjectForm, SHOWN, TicketField,
-    TicketForm, context_name, priority_name, template_help,
+    COMPUTER_NOTE, JumpBox, JumpItem, JumpRow, ProjectField, ProjectForm, SHOWN, TOOLCHAINS_HELP,
+    TicketField, TicketForm, VISIBILITY_NOTE, context_name, priority_name, template_help,
 };
 use crate::tui::image_box::{ImageBox, Phase as ImagePhase};
 use crate::tui::input::{keys, newline_key};
@@ -124,7 +124,10 @@ fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
             },
             ticket_lines(t),
         ),
-        Overlay::Project(p) => ("new project".into(), project_lines(p)),
+        Overlay::Project(p) => (
+            "new project".into(),
+            project_lines(p, text_w(f.area())),
+        ),
         Overlay::Computer(c) => (
             if c.guide.is_some() {
                 "add computer · ssh setup".into()
@@ -776,7 +779,14 @@ fn ticket_lines(t: &TicketForm) -> Vec<Line<'static>> {
     v
 }
 
-fn project_lines(p: &ProjectForm) -> Vec<Line<'static>> {
+/// Grey help text wrapped to the box's width, never cut.
+fn faint_wrapped(v: &mut Vec<Line<'static>>, text: &str, w: usize) {
+    for l in wrap_hard(text, w, "") {
+        v.push(Line::styled(l, theme::faint()));
+    }
+}
+
+fn project_lines(p: &ProjectForm, w: usize) -> Vec<Line<'static>> {
     let at = |f| p.focus == f;
     let mut v = vec![
         field("name", p.name.clone(), at(ProjectField::Name)),
@@ -792,45 +802,44 @@ fn project_lines(p: &ProjectForm) -> Vec<Line<'static>> {
             p.template.clone(),
             at(ProjectField::Template),
         ));
-        v.push(Line::styled(
-            template_help(context_name(p.context), &k.config_path),
-            theme::faint(),
-        ));
+        faint_wrapped(&mut v, &template_help(context_name(p.context), &k.config_path), w);
     }
-    v.extend([
-        field(
-            "description",
-            p.description.clone(),
-            at(ProjectField::Description),
-        ),
-        field("repository", p.repo_url.clone(), at(ProjectField::RepoUrl)),
-        field(
+    v.push(field(
+        "description",
+        p.description.clone(),
+        at(ProjectField::Description),
+    ));
+    v.push(field("repository", p.repo_url.clone(), at(ProjectField::RepoUrl)));
+    if p.adds_existing() {
+        faint_wrapped(&mut v, VISIBILITY_NOTE, w);
+    } else {
+        v.push(field(
             "visibility",
             format!("< {} >", if p.public { "public" } else { "private" }),
             at(ProjectField::Visibility),
-        ),
-        field(
-            "toolchains",
-            p.toolchains.clone(),
-            at(ProjectField::Toolchains),
-        ),
-        Line::styled(
-            if p.adds_existing() {
-                "adds the existing repository"
-            } else {
-                "creates a new repository (leave repository empty)"
-            },
-            theme::faint(),
-        ),
-        Line::styled(
-            "toolchains: go zig node python rust c; empty detects them for an existing repository",
-            theme::faint(),
-        ),
-    ]);
-    if let Some(e) = &p.error {
-        v.push(Line::styled(e.clone(), theme::fg(theme::FAILED)));
+        ));
     }
-    v.push(keys_line("tab next field · enter saves · esc cancels"));
+    v.push(field(
+        "toolchains",
+        p.toolchains.clone(),
+        at(ProjectField::Toolchains),
+    ));
+    faint_wrapped(
+        &mut v,
+        if p.adds_existing() {
+            "adds the existing repository"
+        } else {
+            "creates a new repository (leave repository empty)"
+        },
+        w,
+    );
+    faint_wrapped(&mut v, TOOLCHAINS_HELP, w);
+    if let Some(e) = &p.error {
+        for l in wrap_hard(e, w, "") {
+            v.push(Line::styled(l, theme::fg(theme::FAILED)));
+        }
+    }
+    v.extend(keys_lines("tab next field · enter saves · esc cancels", w));
     v
 }
 
@@ -932,6 +941,21 @@ const GUIDE_HINT: &str = "ctrl-g shows how to set up ssh";
 /// A line of key hints (`tab next field · enter saves · esc cancels`) drawn like the
 /// bottom line: each part's key in bold white, the rest faint. A part that does not
 /// start with a key (`paste only (typing is off)`) stays faint.
+/// `keys_line`, broken between the ` · ` parts into rows of at most `w` characters.
+fn keys_lines(text: &str, w: usize) -> Vec<Line<'static>> {
+    let mut rows: Vec<String> = vec![];
+    for part in text.split(" · ") {
+        match rows.last_mut() {
+            Some(r) if r.chars().count() + 3 + part.chars().count() <= w => {
+                r.push_str(" · ");
+                r.push_str(part);
+            }
+            _ => rows.push(part.to_string()),
+        }
+    }
+    rows.iter().map(|r| keys_line(r)).collect()
+}
+
 fn keys_line(text: &str) -> Line<'static> {
     let mut spans = vec![];
     for (i, part) in text.split(" · ").enumerate() {

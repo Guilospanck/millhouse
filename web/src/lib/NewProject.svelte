@@ -5,7 +5,7 @@
   import { dialogFocus } from './dialog-focus'
   import { addContext, addProject, createProject, getContexts } from './api'
   import { confirmDiscard } from './board'
-  import { existingProjectBody, needsTemplate, newProjectBody, templateError, templateHelp } from './projects'
+  import { TOOLCHAINS_HELP, VISIBILITY_NOTE, existingProjectBody, needsTemplate, newProjectBody, templateError, templateHelp } from './projects'
   import { parseIds } from './toolchains'
   import type { Context, ContextsInfo } from './types'
 
@@ -13,15 +13,18 @@
     oncreated,
     oncancel,
     name: initialName = '',
+    context: initialContext = 'personal',
   }: {
     oncreated: (ticketId: string | null) => void
     oncancel: () => void
     /** Pre-fills the name field (from the picker's `+ new project` row). */
     name?: string
+    /** The context to start on: the one of the project the user came from. */
+    context?: Context
   } = $props()
 
   let name = $state(untrack(() => initialName))
-  let context = $state<Context | ''>('')
+  let context = $state<Context>(untrack(() => initialContext))
   let description = $state('')
   let isPublic = $state(false)
   let repoUrl = $state('')
@@ -41,18 +44,18 @@
   let error = $state<string | null>(null)
   let reply = $state<{ lines: string[]; ticketId: string | null } | null>(null)
 
-  const dirty = $derived(name !== '' || context !== '' || description !== '' || repoUrl !== '' || toolchains !== '' || isPublic)
+  const dirty = $derived(name !== '' || description !== '' || repoUrl !== '' || toolchains !== '' || isPublic)
   const cancel = () => {
     if (reply) oncreated(reply.ticketId)
     else if (confirmDiscard(dirty)) oncancel()
   }
   /** As in the terminal app's form: a repository adds that existing one; none creates a new repository. */
   const existing = $derived(repoUrl.trim() !== '')
-  const ready = $derived(name.trim() !== '' && context !== '' && (existing || description.trim() !== ''))
+  const ready = $derived(name.trim() !== '' && (existing || description.trim() !== ''))
 
   async function submit(e: SubmitEvent) {
     e.preventDefault()
-    if (!ready || busy || context === '') return
+    if (!ready || busy) return
     const got = parseIds(toolchains)
     if ('error' in got) {
       error = got.error
@@ -115,9 +118,13 @@
         {/if}
         <label class="row"><span class="lab">description</span><input class="fld sans" bind:value={description} required={!existing} /></label>
         <label class="row"><span class="lab">repository</span><input class="fld" placeholder="an existing repository's URL, or empty" bind:value={repoUrl} /></label>
-        <div class="row"><span class="lab">visibility</span><Cycle values={['private', 'public']} value={isPublic ? 'public' : 'private'} label="Visibility" onchange={(v) => (isPublic = v === 'public')} /></div>
-        <label class="row"><span class="lab">toolchains</span><input class="fld" placeholder="go zig node python rust c" bind:value={toolchains} /></label>
-        <p class="faint">toolchains: go zig node python rust c; empty detects them for an existing repository</p>
+        {#if existing}
+          <p class="faint">{VISIBILITY_NOTE}</p>
+        {:else}
+          <div class="row"><span class="lab">visibility</span><Cycle values={['private', 'public']} value={isPublic ? 'public' : 'private'} label="Visibility" onchange={(v) => (isPublic = v === 'public')} /></div>
+        {/if}
+        <label class="row"><span class="lab">toolchains</span><input class="fld" placeholder="go, zig, node" bind:value={toolchains} /></label>
+        <p class="faint">{TOOLCHAINS_HELP}</p>
         <p class="faint">{existing ? 'adds the existing repository' : 'creates a new repository (leave repository empty)'}</p>
         {#if error}<p class="err" role="alert">{error}</p>{/if}
         <div class="dfoot">

@@ -94,7 +94,6 @@ describe('contexts in the new project form', () => {
   it('asks for a clone URL only for a context the config lacks', () => {
     expect(needsTemplate(info, 'work')).toBe(true)
     expect(needsTemplate(info, 'personal')).toBe(false)
-    expect(needsTemplate(info, '')).toBe(false)
     expect(needsTemplate(null, 'work')).toBe(false)
   })
 

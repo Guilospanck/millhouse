@@ -37,7 +37,7 @@
   import Agents from './lib/Agents.svelte'
   import { confirmDiscard, groupByStatus, safePrUrl } from './lib/board'
   import { latestWins } from './lib/latest'
-  import { filterByProject } from './lib/projects'
+  import { contextOf, filterByProject } from './lib/projects'
   import { dialogFocus, giveFocus, onGiveBack, restoringFocus } from './lib/dialog-focus'
   import JumpBox from './lib/JumpBox.svelte'
   import KeysOverlay from './lib/KeysOverlay.svelte'
@@ -1671,6 +1671,7 @@
 {#if creatingProject}
   <NewProject
     name={newProjectName}
+    context={contextOf(projects, projectFilter) ?? 'personal'}
     oncancel={() => (creatingProject = false)}
     oncreated={(id) => {
       creatingProject = false

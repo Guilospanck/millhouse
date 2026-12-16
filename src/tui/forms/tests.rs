@@ -118,9 +118,9 @@ fn project_form_builds_create_or_add_json() {
     for c in "app".chars() {
         f.key(k(c));
     }
-    assert!(f.payload().unwrap_err().contains("context"));
+    // the context starts on a real one, so only the description is missing
+    assert_eq!(f.context, Context::Personal);
     f.key(code(KeyCode::Tab));
-    f.key(code(KeyCode::Right));
     f.key(code(KeyCode::Tab));
     for c in "does things".chars() {
         f.key(k(c));
@@ -618,7 +618,7 @@ fn add_and_remove_computer_are_in_the_jump_box() {
 fn project_form_sends_the_toolchains_it_was_given() {
     let mut f = ProjectForm::new();
     f.name = "app".into();
-    f.context = Some(Context::Personal);
+    f.context = Context::Personal;
     f.description = "d".into();
     f.toolchains = "zig, go  go".into();
     let (existing, v) = f.payload().unwrap();
@@ -634,7 +634,7 @@ fn project_form_sends_the_toolchains_it_was_given() {
     f.toolchains = "cobol".into();
     assert!(f.payload().unwrap_err().contains("cobol"));
     // the toolchains line is the last field of the form
-    f.focus = crate::tui::forms::ProjectField::Visibility;
+    f.focus = crate::tui::forms::ProjectField::RepoUrl;
     f.key(code(KeyCode::Tab));
     f.toolchains.clear();
     f.key(k('g'));
@@ -665,9 +665,9 @@ fn project_form_asks_for_a_url_only_for_a_context_the_config_lacks() {
     let mut f = ProjectForm::new();
     f.set_known(known(&["personal"]));
     f.focus = ProjectField::Context;
-    f.key(code(KeyCode::Right)); // personal
     assert!(!f.needs_template() && f.new_context().is_none());
     f.key(code(KeyCode::Right)); // work
+    assert_eq!(f.context, Context::Work);
     assert!(f.needs_template());
     assert_eq!(f.template, "https://github.com/me/{project}.git");
     assert_eq!(
@@ -695,7 +695,7 @@ fn project_form_refuses_a_bad_url_for_a_new_context() {
     f.set_known(known(&["personal"]));
     f.name = "app".into();
     f.description = "d".into();
-    f.context = Some(Context::Work);
+    f.context = Context::Work;
     f.template = "https://github.com/me/repo.git".into();
     assert!(f.payload().unwrap_err().contains("{project}"));
     f.template = "https://github.com/me/{project}.git".into();
@@ -704,6 +704,37 @@ fn project_form_refuses_a_bad_url_for_a_new_context() {
     let mut g = ProjectForm::new();
     g.name = "app".into();
     g.description = "d".into();
-    g.context = Some(Context::Work);
+    g.context = Context::Work;
     assert!(g.new_context().is_none() && g.payload().is_ok());
+}
+
+#[test]
+fn project_form_context_only_cycles_real_contexts() {
+    let mut f = ProjectForm::new();
+    f.focus = ProjectField::Context;
+    assert_eq!(f.context, Context::Personal);
+    for _ in 0..5 {
+        f.key(code(KeyCode::Right));
+        assert!(matches!(f.context, Context::Personal | Context::Work));
+    }
+    f.key(code(KeyCode::Left));
+    f.key(code(KeyCode::Left));
+    assert_eq!(f.context, Context::Work, "wraps back to a real context");
+    assert_eq!(
+        ProjectForm::in_context(Some(Context::Work)).context,
+        Context::Work
+    );
+    assert_eq!(ProjectForm::in_context(None).context, Context::Personal);
+}
+
+#[test]
+fn project_form_skips_visibility_while_a_repository_is_given() {
+    let mut f = ProjectForm::new();
+    f.focus = ProjectField::RepoUrl;
+    f.key(code(KeyCode::Tab));
+    assert_eq!(f.focus, ProjectField::Visibility);
+    f.repo_url = "git@x:y/z.git".into();
+    f.focus = ProjectField::RepoUrl;
+    f.key(code(KeyCode::Tab));
+    assert_eq!(f.focus, ProjectField::Toolchains);
 }
