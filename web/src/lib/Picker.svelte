@@ -124,11 +124,11 @@
           >
             {#if item.dot}<span class="dot" style:color={item.dot}>●</span>{/if}
             {#if item.tile}<span class="tile" style:background={item.tile.color}>{item.tile.letter}</span>{/if}
-            <span class="name"
+            <span class="name" title={item.label}
               >{#each matchParts(item.label, filter ? query : '') as p}{#if p.hit}<u>{p.text}</u>{:else}{p.text}{/if}{/each}</span
             >
             {#each item.marks ?? [] as m (m.glyph)}<span class="mark {m.tone}">{m.glyph}{m.n}</span>{/each}
-            <span class="detail">{item.detail ?? ''}{#if item.recent}<span class="recent"> recent</span>{/if}</span>
+            <span class="detail" title={item.detail ?? undefined}>{item.detail ?? ''}{#if item.recent}<span class="recent"> recent</span>{/if}</span>
           </div>
         {/each}
         {#if offerNew}

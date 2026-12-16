@@ -123,7 +123,7 @@
     {:else}
       <button type="button" class="head" data-computer={g.name} title={g.note} onclick={() => oncomputer(g.name)}>
         <span class="dot {dotTone(g.state)}">●</span>
-        <span class="hname">{g.name}</span>
+        <span class="hname" title={g.name}>{g.name}</span>
         <span class="note" class:off={!g.on}>{g.note}</span>
       </button>
       {#if g.on && g.rows.length === 0 && (g.state === 'local' || g.state === 'connected')}<div class="faint sub">no projects</div>{/if}
@@ -141,7 +141,7 @@
             onclick={() => onselect(g.name, r.name)}
           >
             <span class="tile" style:background={tileColor(r.name)}>{tileLetter(r.name)}</span>
-            <span class="name">{r.name}</span>
+            <span class="name" title={r.name}>{r.name}</span>
             {#if r.removing}<span class="faint">removing</span>{/if}
             {#each r.marks as m (m.glyph)}
               <span class="mark {m.tone}">{m.glyph}{m.n}</span>
@@ -191,7 +191,7 @@
           {/if}
         </div>
         {#if r.hint}<div class="sub faint">{r.hint}</div>{/if}
-        {#if r.image}<div class="sub" class:warn={r.image.warn} class:faint={!r.image.warn}>{r.image.text}</div>{/if}
+        {#if r.image}<div class="sub" title={r.image.text} class:warn={r.image.warn} class:faint={!r.image.warn}>{r.image.text}</div>{/if}
         {#if r.warn}<div class="sub warn">{r.warn}</div>{/if}
         {#each r.agents as a (a.ticket)}
           {@const sel = here && ticket === a.ticket}

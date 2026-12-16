@@ -102,7 +102,7 @@
       ondragover={(e) => over(e, status)}
       ondrop={(e) => drop(e, status)}
     >
-      <h2>
+      <h2 title={lane.label}>
         <span class="label tone-{LANE_TONE[status]}">{lane.label}</span>
         <span class="count">{lanes[i].length}</span>
       </h2>

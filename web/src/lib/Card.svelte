@@ -65,14 +65,14 @@
   ondragend={ondragfinish}
   onclick={() => onselect(ticket.id)}
   type="button">
-  <span class="c-title" class:untitled={!ticket.title}
+  <span class="c-title" class:untitled={!ticket.title} title={title}
     >{#if problems.length > 0}<span class="mark" title={problems.join(', ')} aria-label="problems">⚠</span>{/if}{title}</span
   >
   <span class="c-state tone-{state.tone}">
     {#if state.spin}<span class="spin"></span>{:else}{state.glyph}{/if}
     {state.text}
   </span>
-  <span class="c-meta">
+  <span class="c-meta" title={cardMeta(ticket)}>
     {cardMeta(ticket)}
     {#if context}<span class="ctx {context}">{context}</span>{/if}
     {#if pr}

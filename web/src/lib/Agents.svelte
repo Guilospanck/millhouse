@@ -72,7 +72,7 @@
       {#if rows.length === 0}<span class="none">no agents</span>{/if}
       {#each rows as r (`${r.computer}|${r.ticket}`)}
         <button type="button" class="chip" data-row={`${r.computer}|${r.ticket}`} class:on={isSel(r)} aria-pressed={isSel(r)} onclick={() => onselect(r.computer, r.ticket)}>
-          <span style:color={COLOR[r.mark]}>{MARK_GLYPH[r.mark]}</span> <span class="id">{r.ticket}</span> <span class="cstep">{r.stepLine}</span>
+          <span style:color={COLOR[r.mark]}>{MARK_GLYPH[r.mark]}</span> <span class="id">{r.ticket}</span> <span class="cstep" title={r.stepLine}>{r.stepLine}</span>
         </button>
       {/each}
     </div>
@@ -87,9 +87,9 @@
             <span class="line1">
               <span class="glyph" style:color={COLOR[r.mark]}>{MARK_GLYPH[r.mark]}</span>
               <span class="id">{r.ticket}</span>
-              <span class="title">{r.title}</span>
+              <span class="title" title={r.title}>{r.title}</span>
             </span>
-            <span class="step">{r.stepLine}</span>
+            <span class="step" title={r.stepLine}>{r.stepLine}</span>
           </button>
         {/each}
       </div>
@@ -99,7 +99,7 @@
         <div class="pane-head">
           <span style:color={COLOR[current.mark]}>{MARK_GLYPH[current.mark]}</span>
           <span class="full">{current.ticket}</span>
-          <span class="title">{current.title}</span>
+          <span class="title" title={current.title}>{current.title}</span>
           <span class="grow"></span>
           {#if inSession}
             <button type="button" class="leave" onclick={onleave}>Leave <kbd>ctrl-]</kbd></button>
