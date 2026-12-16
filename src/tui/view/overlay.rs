@@ -1458,7 +1458,7 @@ mod tests {
         for want in [
             "shared settings for a group of projects",
             "> personal used by: 2 projects",
-            "work no project",
+            "work (no project)",
             "j/k move",
             "enter opens",
             "e edit as text",

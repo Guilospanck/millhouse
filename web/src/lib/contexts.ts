@@ -49,11 +49,11 @@ export function inputText(r: ContextSummary, i: number): string {
 /** The list's words for the projects using a context (`Row::used_short`). */
 export function usedShort(r: ContextSummary): string {
   const n = r.projects.length
-  return n === 0 ? 'no project' : n === 1 ? 'used by: 1 project' : `used by: ${n} projects`
+  return n === 0 ? '(no project)' : n === 1 ? 'used by: 1 project' : `used by: ${n} projects`
 }
 
 /** The project names, as the details say them (`Row::used_by`). */
-export const usedBy = (r: ContextSummary) => (r.projects.length === 0 ? 'no project' : r.projects.map(clean).join(', '))
+export const usedBy = (r: ContextSummary) => (r.projects.length === 0 ? '(no project)' : r.projects.map(clean).join(', '))
 
 /** The value to send for what was typed in setting `i`, or what is wrong with it (`field_value`). */
 export function fieldValue(i: number, typed: string): { value: string | string[] | number | null } | { error: string } {

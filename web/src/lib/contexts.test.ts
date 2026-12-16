@@ -33,7 +33,7 @@ describe('contexts view', () => {
     const w = row({ providers: ['a', 'b'], toolchains: ['go'], stage_max_secs: 900, projects: [] })
     expect(usedShort(row())).toBe('used by: 2 projects')
     expect(usedShort(row({ projects: ['a'] }))).toBe('used by: 1 project')
-    expect(usedShort(w)).toBe('no project')
+    expect(usedShort(w)).toBe('(no project)')
     expect(usedBy(row())).toBe('app, lib')
     expect(shown(row(), 3)).toBe("osh's defaults")
     expect(shown(row(), 4)).toBe('none')

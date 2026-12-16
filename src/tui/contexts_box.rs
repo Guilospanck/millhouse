@@ -87,7 +87,7 @@ impl Row {
     /// The projects using it, as the list says it.
     pub fn used_short(&self) -> String {
         match self.projects.len() {
-            0 => "no project".to_string(),
+            0 => "(no project)".to_string(),
             1 => "used by: 1 project".to_string(),
             n => format!("used by: {n} projects"),
         }
@@ -96,7 +96,7 @@ impl Row {
     /// The project names, as the details view says it.
     pub fn used_by(&self) -> String {
         if self.projects.is_empty() {
-            "no project".to_string()
+            "(no project)".to_string()
         } else {
             self.projects.join(", ")
         }
@@ -459,7 +459,7 @@ mod tests {
         let b = sample();
         assert_eq!(b.rows.len(), 2);
         assert_eq!(b.rows[0].used_short(), "used by: 2 projects");
-        assert_eq!(b.rows[1].used_short(), "no project");
+        assert_eq!(b.rows[1].used_short(), "(no project)");
         assert_eq!(b.rows[0].used_by(), "app, lib");
         assert_eq!(b.rows[0].shown(3), "osh's defaults");
         assert_eq!(b.rows[0].shown(4), "none");
