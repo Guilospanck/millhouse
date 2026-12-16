@@ -113,11 +113,9 @@ fn lines_of(i: usize, b: &PanelBlock, board: bool, confirm: Option<Confirm>) -> 
         };
         out.push(pl(
             i,
-            vec![
-                seg(format!("  {q} "), theme::fg(theme::AMBER)),
-                seg("y yes  n no", theme::bold(theme::BRIGHT)),
-            ],
-            vec![],
+            vec![seg(format!("  {q}"), theme::fg(theme::AMBER))],
+            // at the right: a narrow panel cuts the question, never the answers' keys
+            vec![seg("y yes  n no", theme::bold(theme::BRIGHT))],
         ));
     }
     out
@@ -363,6 +361,25 @@ mod tests {
         assert_eq!(last.text, "boom");
         assert_eq!(last.style, theme::fg(theme::AMBER));
         assert_ne!(theme::AMBER, theme::FAILED);
+    }
+
+    #[test]
+    fn a_narrow_panel_keeps_the_answers_of_a_question() {
+        use crate::computers::Computer;
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut p = McpPanel::new(&[Computer::this_mac()], crate::computers::this_computer());
+        p.confirm = Some(Confirm::OshStop(0));
+        let mut term = Terminal::new(TestBackend::new(44, 12)).unwrap();
+        term.draw(|f| {
+            draw(f, f.area(), &p);
+        })
+        .unwrap();
+        let b = term.backend().buffer().clone();
+        let text: String = (0..12)
+            .flat_map(|y| (0..44).map(move |x| (x, y)))
+            .map(|(x, y)| b[(x, y)].symbol().to_string())
+            .collect();
+        assert!(text.contains("y yes  n no"), "{text}");
     }
 
     #[test]
