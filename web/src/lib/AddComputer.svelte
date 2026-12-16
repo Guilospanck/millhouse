@@ -123,7 +123,7 @@
         {#if reply.check.advice}<p class="advice">{reply.check.advice}</p>{/if}
         <p role="status" class:err={!reply.saved} class:saved={reply.saved}>{checkSummary(reply.check, reply.saved)}</p>
         {#if error}<p class="err" role="alert">{error}</p>{/if}
-        <p class="faint"><kbd>ctrl-g</kbd> shows how to set up ssh</p>
+        {#if !reply.check.ok}<p class="faint"><kbd>ctrl-g</kbd> shows how to set up ssh</p>{/if}
         <div class="dfoot">
           <span class="faint">{reply.saved ? 'enter shows its board · esc closes' : 'a saves anyway · r checks again · e edits · esc closes'}</span>
           <span class="btns">

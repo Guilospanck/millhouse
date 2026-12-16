@@ -960,7 +960,10 @@ fn computer_lines(c: &ComputerForm, w: usize, room: usize) -> Vec<Line<'static>>
                     "a saves anyway · r checks again · e edits · esc closes",
                 ));
             }
-            v.push(keys_line(GUIDE_HINT));
+            // the ssh guide helps with a failed check, not after a good one
+            if !check.ok {
+                v.push(keys_line(GUIDE_HINT));
+            }
         }
     }
     v
@@ -1732,6 +1735,19 @@ mod tests {
         assert!(s.contains("Set up key login"), "{s}");
         assert!(s.contains("a saves anyway"), "{s}");
         assert!(s.contains("ctrl-g shows how to set up ssh"), "{s}");
+        // a good check has no use for the ssh guide
+        let mut ok = ComputerForm::new();
+        ok.state = CompState::Checked {
+            check: Check {
+                ok: true,
+                steps: vec![],
+                advice: None,
+            },
+            saved: true,
+        };
+        let s = screen(&Overlay::Computer(Box::new(ok)), 100, 30);
+        assert!(s.contains("enter shows its board"), "{s}");
+        assert!(!s.contains("ctrl-g"), "{s}");
     }
 
     #[test]
