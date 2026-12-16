@@ -1591,7 +1591,7 @@ mod tests {
         assert!(s.contains("> mh-p"), "{s}");
         assert!(s.contains("that is not mh-p-bob"), "{s}");
         assert!(
-            s.contains("enter deletes and recreates · esc goes back"),
+            s.contains("type the sandbox's name · esc goes back"),
             "{s}"
         );
         // A short screen keeps the key line and scrolls the rest.

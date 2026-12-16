@@ -258,14 +258,20 @@ impl ImageBox {
         format!("new image for {}", self.project)
     }
 
-    /// The key line: each answer's key, then scrolling and closing.
+    /// The key line: each open answer's key, then scrolling and closing.
     pub fn hint(&self) -> String {
-        if matches!(self.phase, Phase::Armed { .. }) {
-            return "enter deletes and recreates · esc goes back".into();
+        if let Phase::Armed { typed, .. } = &self.phase {
+            return if !self.sandbox.is_empty() && *typed == self.sandbox {
+                "enter deletes and recreates · esc goes back".into()
+            } else {
+                "type the sandbox's name · esc goes back".into()
+            };
         }
+        // an answer the server refused is not offered here: its reason is in the text
         let mut parts: Vec<String> = self
             .choices
             .iter()
+            .filter(|c| c.refused.is_none())
             .map(|c| format!("{} {}", c.key, label(&c.answer).to_lowercase()))
             .collect();
         parts.push("j/k scroll".into());
@@ -547,6 +553,19 @@ mod tests {
     }
 
     #[test]
+    fn the_hint_offers_enter_only_on_the_full_name_and_skips_refused_answers() {
+        let mut b = ImageBox::from_preview(&preview(true)).unwrap();
+        assert_eq!(b.hint(), "d delete and recreate · n run without it · j/k scroll · esc closes");
+        b.choices[1].refused = Some("runs use the sandbox".into());
+        assert_eq!(b.hint(), "d delete and recreate · j/k scroll · esc closes");
+        b.key(key(KeyCode::Char('d')));
+        for c in "mh-p-bob".chars() {
+            b.key(key(KeyCode::Char(c)));
+        }
+        assert_eq!(b.hint(), "enter deletes and recreates · esc goes back");
+    }
+
+    #[test]
     fn d_only_arms_the_delete_and_the_typed_sandbox_name_confirms_it() {
         let mut b = ImageBox::from_preview(&preview(true)).unwrap();
         // A stray `d` (the box opens by itself) sends nothing.
@@ -558,7 +577,7 @@ mod tests {
                 wrong: false
             }
         );
-        assert_eq!(b.hint(), "enter deletes and recreates · esc goes back");
+        assert_eq!(b.hint(), "type the sandbox's name · esc goes back");
         assert!(
             b.armed_lines()
                 .contains(&"type mh-p-bob and enter to delete it:".to_string()),

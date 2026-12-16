@@ -97,7 +97,7 @@
           <span class="hintline">{imageHint(box)}</span>
           <span class="btns">
             <button type="button" class="btn" onclick={() => pick('Escape')}>back <span class="k">esc</span></button>
-            <button type="button" class="btn go danger" onclick={() => pick('Enter')}
+            <button type="button" class="btn go danger" disabled={box.phase.kind !== 'armed' || box.sandbox === '' || box.phase.typed !== box.sandbox} onclick={() => pick('Enter')}
               >{label('delete and recreate')} <span class="k">enter</span></button
             >
           </span>
@@ -119,7 +119,8 @@
                 class="btn"
                 class:go={c.answer !== 'run without it'}
                 class:danger={c.answer === 'delete and recreate'}
-                disabled={box.phase.kind !== 'choosing'}
+                disabled={box.phase.kind !== 'choosing' || c.refused !== null}
+                title={c.refused ?? undefined}
                 onclick={() => pick(c.key)}
               >{label(c.answer)} <span class="k">{c.key}</span></button>
             {/each}

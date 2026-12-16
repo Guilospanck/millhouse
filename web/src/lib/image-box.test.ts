@@ -94,8 +94,11 @@ describe('image box', () => {
     // A stray d (the box opens by itself) sends nothing.
     expect(press('d')).toEqual({ kind: 'none' })
     expect(b.phase).toEqual({ kind: 'armed', typed: '', wrong: false })
-    expect(imageHint(b)).toBe('enter deletes and recreates · esc goes back')
+    expect(imageHint(b)).toBe("type the sandbox's name · esc goes back")
     expect(armedLines(b)).toContain('type mh-p-bob and enter to delete it:')
+    type('mh-p-bob')
+    expect(imageHint(b)).toBe('enter deletes and recreates · esc goes back')
+    for (let i = 0; i < 8; i++) press('Backspace')
     // While armed, the answers' keys are only typed.
     type('n')
     expect(press('Enter')).toEqual({ kind: 'none' })

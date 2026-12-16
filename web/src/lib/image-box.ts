@@ -193,8 +193,11 @@ export function imageBox(v: ImagePreview): ImageBox | null {
 
 /** The key line: each answer's key, then scrolling and closing. */
 export function imageHint(b: ImageBox): string {
-  if (b.phase.kind === 'armed') return 'enter deletes and recreates · esc goes back'
-  return [...b.choices.map((c) => `${c.key} ${label(c.answer).toLowerCase()}`), 'j/k scroll', 'esc closes'].join(' · ')
+  if (b.phase.kind === 'armed') {
+    return b.sandbox !== '' && b.phase.typed === b.sandbox ? 'enter deletes and recreates · esc goes back' : "type the sandbox's name · esc goes back"
+  }
+  // an answer the server refused is not offered here: its reason is in the text
+  return [...b.choices.filter((c) => c.refused === null).map((c) => `${c.key} ${label(c.answer).toLowerCase()}`), 'j/k scroll', 'esc closes'].join(' · ')
 }
 
 /** A key in the box. */
