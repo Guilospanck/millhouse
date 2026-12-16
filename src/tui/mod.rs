@@ -14,6 +14,7 @@ pub mod forms;
 pub mod image_box;
 pub mod input;
 pub mod layout;
+pub mod line_input;
 pub mod markdown;
 pub mod mcp_panel;
 pub mod notify;

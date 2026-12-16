@@ -1,7 +1,7 @@
 use super::*;
 use crate::tui::steps::StepState;
 use crate::tui::view::overlay::draw_reader;
-use crossterm::event::KeyCode;
+use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use serde_json::json;
@@ -390,4 +390,18 @@ fn a_just_ended_shell_step_shows_its_live_lines_until_the_saved_file_is_listed()
     let screen = draw(&a, &r, 60, 8).join("\n");
     assert!(screen.contains("from the saved file"), "{screen}");
     assert!(!screen.contains("cloning repo"), "{screen}");
+}
+
+#[test]
+fn the_search_text_inserts_at_the_cursor() {
+    let mut r = saved(&app());
+    press(&mut r, KeyCode::Char('/'));
+    for c in "fo".chars() {
+        press(&mut r, KeyCode::Char(c));
+    }
+    press(&mut r, KeyCode::Left);
+    press(&mut r, KeyCode::Char('x'));
+    assert_eq!(r.typing.as_ref().unwrap(), "fxo");
+    press(&mut r, KeyCode::Enter);
+    assert_eq!(r.query, "fxo");
 }

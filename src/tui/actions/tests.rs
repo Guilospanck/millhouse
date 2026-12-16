@@ -2052,9 +2052,31 @@ async fn colon_x_enter_quits() {
 }
 
 #[tokio::test]
+async fn the_search_overlay_inserts_at_the_cursor() {
+    let mut f = fix();
+    f.ui.overlay = Some(Overlay::Search(Default::default()));
+    f.type_str("ac").await;
+    f.key(KeyCode::Left).await;
+    f.type_str("b").await;
+    assert!(matches!(&f.ui.overlay, Some(Overlay::Search(s)) if s == "abc"));
+    f.key(KeyCode::Enter).await;
+    assert_eq!(f.app.search.as_deref(), Some("abc"));
+}
+
+#[tokio::test]
+async fn a_paste_in_a_one_line_field_goes_in_at_the_cursor_with_no_enter() {
+    let mut f = fix();
+    f.ui.overlay = Some(Overlay::Search(Default::default()));
+    f.type_str("ad").await;
+    f.key(KeyCode::Left).await;
+    f.paste("b\nc").await;
+    assert!(matches!(&f.ui.overlay, Some(Overlay::Search(s)) if s == "ab cd"));
+}
+
+#[tokio::test]
 async fn colon_in_the_search_overlay_is_text() {
     let mut f = fix();
-    f.ui.overlay = Some(Overlay::Search(String::new()));
+    f.ui.overlay = Some(Overlay::Search(Default::default()));
     f.type_str(":q").await;
     assert!(matches!(&f.ui.overlay, Some(Overlay::Search(s)) if s == ":q"));
 }

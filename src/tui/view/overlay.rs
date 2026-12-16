@@ -13,6 +13,7 @@ use crate::tui::forms::{
 };
 use crate::tui::image_box::{ImageBox, Phase as ImagePhase};
 use crate::tui::input::{keys, newline_key};
+use crate::tui::line_input::{CURSOR, LineInput, width};
 use crate::tui::remove_box::{RemoveBox, RemoveState};
 use crate::tui::rich::reflow_all;
 use crate::tui::state::App;
@@ -27,8 +28,6 @@ use ratatui::widgets::{
     Block, BorderType, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
 };
 use serde_json::Value;
-
-const CURSOR: &str = "▏";
 
 /// Draw an overlay. The MCP panel takes over the whole screen (all but the bottom line) and
 /// returns what can be clicked in it; the others are boxes over the board and return nothing.
@@ -95,7 +94,7 @@ fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
             "search".into(),
             vec![Line::from(vec![
                 Span::styled("/ ", theme::faint()),
-                Span::styled(format!("{s}{CURSOR}"), theme::text()),
+                Span::styled(s.window(text_w(f.area()).saturating_sub(2)), theme::text()),
             ])],
         ),
         Overlay::Jump(j) => ("jump".into(), jump_lines(app, j, text_w(f.area()))),
@@ -271,7 +270,7 @@ pub fn draw_reader(f: &mut Frame, app: &App, r: &crate::tui::reader::Reader) {
     let foot = match &r.typing {
         Some(t) => Line::from(vec![
             Span::styled("/ ", theme::faint()),
-            Span::styled(format!("{t}{CURSOR}"), theme::text()),
+            Span::styled(t.window(w.saturating_sub(2)), theme::text()),
         ]),
         None => {
             let mut spans = vec![];
@@ -394,7 +393,7 @@ fn remove_tail(b: &RemoveBox, app: &App, w: usize) -> Vec<Line<'static>> {
             } else {
                 theme::text()
             };
-            let prompt = format!("type {} to remove it: {}{CURSOR}", b.project, b.typed);
+            let prompt = format!("type {} to remove it: {}", b.project, b.typed.with_cursor());
             for l in wrap_hard(&prompt, w, "") {
                 v.push(Line::styled(l, style));
             }
@@ -524,12 +523,7 @@ fn claude_token_lines(b: &ClaudeTokenBox, app: &App, w: usize) -> Vec<Line<'stat
             }
         }
     }
-    let keys = if b.local() {
-        "c copies claude setup-token · r checks again · paste only (typing is off) · backspace clears · enter stores · esc closes"
-    } else {
-        "r checks again · esc closes"
-    };
-    v.push(keys_line(keys));
+    v.push(keys_line(&b.hint()));
     v
 }
 
@@ -713,12 +707,27 @@ fn editor_lines(e: &Editor, focused: bool) -> Vec<Line<'static>> {
 }
 
 fn field(label: &str, value: String, focused: bool) -> Line<'static> {
-    let mark = if focused { "> " } else { "  " };
     let shown = if focused {
         format!("{value}{CURSOR}")
     } else {
         value
     };
+    field_shown(label, shown, focused)
+}
+
+/// A text field: the value with the cursor at its place while focused (a long value is
+/// wrapped by the box, so the cursor is always in sight).
+fn text_field(label: &str, value: &LineInput, focused: bool) -> Line<'static> {
+    let shown = if focused {
+        value.with_cursor()
+    } else {
+        value.to_string()
+    };
+    field_shown(label, shown, focused)
+}
+
+fn field_shown(label: &str, shown: String, focused: bool) -> Line<'static> {
+    let mark = if focused { "> " } else { "  " };
     Line::from(vec![
         Span::styled(mark, theme::bold(theme::BRIGHT)),
         Span::styled(format!("{label:<12}"), theme::faint()),
@@ -739,16 +748,20 @@ fn ticket_lines(t: &TicketForm) -> Vec<Line<'static>> {
         v.push(Line::styled(top.clone(), theme::bold(theme::NEEDS_YOU)));
     }
     let at = |f| t.focus == f;
-    v.push(field("title", t.title.clone(), at(TicketField::Title)));
-    let mut project = t.project.clone();
+    v.push(text_field("title", &t.title, at(TicketField::Title)));
+    let mut project = if at(TicketField::Project) {
+        t.project.with_cursor()
+    } else {
+        t.project.to_string()
+    };
     if at(TicketField::Project) {
         let s = t.suggestions();
         if !s.is_empty() && s.len() < t.projects.len() {
             project = format!("{project}  ({})", s.join(", "));
         }
     }
-    v.push(field("project", project, at(TicketField::Project)));
-    v.push(field("tags", t.tags.clone(), at(TicketField::Tags)));
+    v.push(field_shown("project", project, at(TicketField::Project)));
+    v.push(text_field("tags", &t.tags, at(TicketField::Tags)));
     v.push(field("description", String::new(), false));
     v.extend(editor_lines(&t.desc, at(TicketField::Description)));
     v.push(field(
@@ -798,7 +811,7 @@ fn faint_wrapped(v: &mut Vec<Line<'static>>, text: &str, w: usize) {
 fn project_lines(p: &ProjectForm, w: usize) -> Vec<Line<'static>> {
     let at = |f| p.focus == f;
     let mut v = vec![
-        field("name", p.name.clone(), at(ProjectField::Name)),
+        text_field("name", &p.name, at(ProjectField::Name)),
         field(
             "context",
             format!("< {} >", context_name(p.context)),
@@ -806,9 +819,9 @@ fn project_lines(p: &ProjectForm, w: usize) -> Vec<Line<'static>> {
         ),
     ];
     if let (true, Some(k)) = (p.needs_template(), &p.known) {
-        v.push(field(
+        v.push(text_field(
             "clone url",
-            p.template.clone(),
+            &p.template,
             at(ProjectField::Template),
         ));
         faint_wrapped(
@@ -817,14 +830,14 @@ fn project_lines(p: &ProjectForm, w: usize) -> Vec<Line<'static>> {
             w,
         );
     }
-    v.push(field(
+    v.push(text_field(
         "description",
-        p.description.clone(),
+        &p.description,
         at(ProjectField::Description),
     ));
-    v.push(field(
+    v.push(text_field(
         "repository",
-        p.repo_url.clone(),
+        &p.repo_url,
         at(ProjectField::RepoUrl),
     ));
     if p.adds_existing() {
@@ -836,9 +849,9 @@ fn project_lines(p: &ProjectForm, w: usize) -> Vec<Line<'static>> {
             at(ProjectField::Visibility),
         ));
     }
-    v.push(field(
+    v.push(text_field(
         "toolchains",
-        p.toolchains.clone(),
+        &p.toolchains,
         at(ProjectField::Toolchains),
     ));
     faint_wrapped(
@@ -904,7 +917,7 @@ fn computer_lines(c: &ComputerForm, w: usize, room: usize) -> Vec<Line<'static>>
                 wrapped(&mut v, e, theme::fg(theme::FAILED));
             }
             v.push(keys_line(
-                "tab next field · enter checks and adds · esc cancels",
+                "tab next field · ←/→ move · enter checks and adds · esc cancels",
             ));
             v.push(keys_line(GUIDE_HINT));
         }
@@ -1033,26 +1046,20 @@ const PROGRAM_HINT: &str = "empty: ssh finds it";
 
 /// A form field drawn as an input box: the label, then a shaded row `w` wide holding the
 /// value (with the cursor while focused) or, while empty, `hint` in faint text.
-fn input(label: &str, value: &str, hint: &str, focused: bool, w: usize) -> Line<'static> {
+fn input(label: &str, value: &LineInput, hint: &str, focused: bool, w: usize) -> Line<'static> {
     let mark = if focused { "> " } else { "  " };
     let label = format!("{label:<11}");
     let room = w.saturating_sub(mark.chars().count() + label.chars().count() + 1);
     let bg = theme::paint(theme::SELECTION);
-    let (text, style) = if value.is_empty() && !focused {
-        (hint.to_string(), theme::faint())
+    // a long value is cut with a `…` where text is hidden; the cursor stays in sight
+    let (shown, style) = if value.is_empty() && !focused {
+        (theme::ellipsize(hint, room.max(1)), theme::faint())
     } else if focused {
-        (format!("{value}{CURSOR}"), theme::bright())
+        (value.window(room.saturating_sub(1).max(1)), theme::bright())
     } else {
-        (value.to_string(), theme::text())
+        (theme::ellipsize(value, room.max(1)), theme::text())
     };
-    // the end of a long value stays in sight
-    let n = text.chars().count();
-    let shown: String = if n > room.saturating_sub(1) {
-        text.chars().skip(n + 1 - room.max(1)).collect()
-    } else {
-        text
-    };
-    let pad = room.saturating_sub(shown.chars().count());
+    let pad = room.saturating_sub(width(&shown));
     Line::from(vec![
         Span::styled(mark, theme::bold(theme::BRIGHT)),
         Span::styled(
@@ -1149,7 +1156,7 @@ fn remove_computer_lines(b: &RemoveComputerBox, w: usize) -> Vec<Line<'static>> 
 fn jump_lines(app: &App, j: &JumpBox, w: usize) -> Vec<Line<'static>> {
     let mut v = vec![Line::from(vec![
         Span::styled(": ", theme::faint()),
-        Span::styled(format!("{}{CURSOR}", j.query), theme::bright()),
+        Span::styled(j.query.window(w.saturating_sub(2)), theme::bright()),
     ])];
     let results = j.results(app);
     if results.is_empty() {
@@ -1680,6 +1687,22 @@ mod tests {
         assert!(s.contains("add computer"), "{s}");
         assert!(s.contains("> name") && s.contains("mini"), "{s}");
         assert!(s.contains("enter checks and adds"), "{s}");
+        // the cursor is drawn where it is, and a long value keeps it in sight
+        let mut g = ComputerForm::new();
+        g.name = "mini".into();
+        g.key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Left,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        let s = screen(&Overlay::Computer(Box::new(g.clone())), 100, 30);
+        assert!(s.contains(&format!("min{CURSOR}i")), "{s}");
+        g.name = "n".repeat(120).into();
+        g.name.key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Home,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        let s = screen(&Overlay::Computer(Box::new(g)), 100, 30);
+        assert!(s.contains(CURSOR) && s.contains('…'), "{s}");
         f.state = CompState::Checked {
             check: Check {
                 ok: false,

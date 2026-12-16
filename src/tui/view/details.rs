@@ -241,13 +241,32 @@ fn rows(app: &App, t: &Ticket, w: usize, zoomed: bool, focused: bool) -> Vec<Row
         if t.history.is_empty() {
             rows.push(Row::new(Line::styled("empty", theme::faint())));
         }
+        // every line of an entry shows (a runtime hint sits on a later line), wrapped under
+        // the text of the first one
         for h in &t.history {
-            let text = h.text.lines().next().unwrap_or("");
-            rows.push(Row::new(Line::from(vec![
-                Span::styled(format!("{} ", date(h.at)), theme::faint()),
-                Span::styled(format!("{} ", h.actor), theme::bright()),
-                Span::styled(text.to_string(), theme::text()),
-            ])));
+            let date = format!("{} ", date(h.at));
+            let actor = format!("{} ", h.actor);
+            let pw = date.chars().count() + actor.chars().count();
+            let body = crate::tui::rich::lines(&h.text, w.saturating_sub(pw).max(1), theme::text());
+            if body.is_empty() {
+                rows.push(Row::new(Line::from(vec![
+                    Span::styled(date, theme::faint()),
+                    Span::styled(actor, theme::bright()),
+                ])));
+                continue;
+            }
+            let mut first = Some((date, actor));
+            for l in body {
+                let mut spans = match first.take() {
+                    Some((d, a)) => vec![
+                        Span::styled(d, theme::faint()),
+                        Span::styled(a, theme::bright()),
+                    ],
+                    None => vec![Span::raw(" ".repeat(pw))],
+                };
+                spans.extend(l.spans);
+                rows.push(Row::new(Line::from(spans)));
+            }
         }
     }
     rows

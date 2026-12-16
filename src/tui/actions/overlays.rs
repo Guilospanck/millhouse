@@ -6,7 +6,6 @@ use crate::tui::computer_box::{CompOut, CompState, RemoveCompState, RemoveComput
 use crate::tui::editor::EditorOut;
 use crate::tui::forms::{FormOut, JumpCmd, JumpItem, JumpOut};
 use crate::tui::image_box::{Out as ImageOut, Phase as ImagePhase};
-use crate::tui::input::typable;
 use crate::tui::layout::{Layout, Part};
 use crate::tui::mcp_panel::PanelOut;
 use crate::tui::reader::Out;
@@ -71,16 +70,11 @@ impl<A: ApiLike> Actor<A> {
             },
             Overlay::Search(mut s) => match k.code {
                 KeyCode::Esc => app.search = None,
-                KeyCode::Enter => app.search = Some(s).filter(|s| !s.is_empty()),
-                KeyCode::Backspace => {
-                    s.pop();
+                KeyCode::Enter => app.search = Some(s.to_string()).filter(|s| !s.is_empty()),
+                _ => {
+                    s.key(k);
                     ui.overlay = Some(Overlay::Search(s));
                 }
-                KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) && typable(c) => {
-                    s.push(c);
-                    ui.overlay = Some(Overlay::Search(s));
-                }
-                _ => ui.overlay = Some(Overlay::Search(s)),
             },
             Overlay::Token(mut b) => {
                 if b.state == TokenState::Checking {

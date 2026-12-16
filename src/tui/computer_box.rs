@@ -2,6 +2,7 @@
 //! drawing, no I/O; the check and the file change run as jobs (`crate::computers`).
 
 use super::forms::{FormOut, type_text};
+use super::line_input::LineInput;
 use crate::computers::check::Check;
 use crate::computers::file::NewComputer;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -38,11 +39,11 @@ pub enum CompState {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComputerForm {
-    pub name: String,
-    pub ssh: String,
-    pub millhouse: String,
-    pub osh: String,
-    pub claude: String,
+    pub name: LineInput,
+    pub ssh: LineInput,
+    pub millhouse: LineInput,
+    pub osh: LineInput,
+    pub claude: LineInput,
     pub focus: CompField,
     pub error: Option<String>,
     pub state: CompState,
@@ -76,11 +77,11 @@ impl Default for ComputerForm {
 impl ComputerForm {
     pub fn new() -> ComputerForm {
         ComputerForm {
-            name: String::new(),
-            ssh: String::new(),
-            millhouse: String::new(),
-            osh: String::new(),
-            claude: String::new(),
+            name: LineInput::new(),
+            ssh: LineInput::new(),
+            millhouse: LineInput::new(),
+            osh: LineInput::new(),
+            claude: LineInput::new(),
             focus: CompField::Name,
             error: None,
             state: CompState::Editing,
@@ -101,7 +102,7 @@ impl ComputerForm {
         }
     }
 
-    fn field(&mut self) -> &mut String {
+    fn field(&mut self) -> &mut LineInput {
         match self.focus {
             CompField::Name => &mut self.name,
             CompField::Ssh => &mut self.ssh,
@@ -262,6 +263,27 @@ mod tests {
             CompOut::Submit { anyway: false }
         );
         assert_eq!(f.key(key(KeyCode::Esc)), CompOut::Cancel);
+    }
+
+    #[test]
+    fn every_field_inserts_at_the_cursor() {
+        let mut f = ComputerForm::new();
+        typed(&mut f, "mni");
+        f.key(key(KeyCode::Left));
+        f.key(key(KeyCode::Left));
+        typed(&mut f, "i");
+        assert_eq!(f.name, "mini");
+        f.key(key(KeyCode::Tab));
+        f.key(key(KeyCode::Tab));
+        f.key(key(KeyCode::Tab));
+        typed(&mut f, "/opt/sh");
+        f.key(key(KeyCode::Left));
+        f.key(key(KeyCode::Left));
+        typed(&mut f, "o");
+        assert_eq!(f.osh, "/opt/osh");
+        f.key(key(KeyCode::Home));
+        f.key(key(KeyCode::Delete));
+        assert_eq!(f.osh, "opt/osh");
     }
 
     fn checked(saved: bool) -> ComputerForm {

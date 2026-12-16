@@ -444,6 +444,27 @@ fn details_show_the_branch_of_the_full_name() {
 }
 
 #[test]
+fn details_zoom_history_shows_every_line_of_an_entry_indented() {
+    let mut t = ticket("W-1", Status::Working);
+    t.history = vec![HistoryEntry {
+        at: OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap(),
+        actor: "runner".into(),
+        text: "Docker is not running\nstart it:\n`colima start` (macOS)".into(),
+    }];
+    let mut a = app(vec![t]);
+    a.ticket = Some("W-1".into());
+    let (b, _) = render(&a, &zoom(Part::Details), 100, 40);
+    let t = all(&b);
+    assert!(t.contains("Docker is not running"), "{t}");
+    assert!(t.contains("start it:"), "{t}");
+    assert!(t.contains("colima start"), "{t}");
+    // the later lines sit under the text of the first, not under the date
+    let row = t.lines().find(|l| l.contains("colima start")).unwrap();
+    let first = t.lines().find(|l| l.contains("Docker is not")).unwrap();
+    assert_eq!(row.find("colima"), first.find("Docker"), "{t}");
+}
+
+#[test]
 fn details_zoom_lists_the_history() {
     let mut t = ticket("W-1", Status::Working);
     t.history = vec![HistoryEntry {

@@ -136,7 +136,8 @@ impl ClaudeTokenBox {
         }
         if k.modifiers.is_empty() {
             match k.code {
-                KeyCode::Char('c') => return BoxOut::Copy,
+                // the setup command is copied on this Mac's board only, as in the web box
+                KeyCode::Char('c') if self.local() => return BoxOut::Copy,
                 KeyCode::Char('r') => {
                     self.state = ClaudeTokenState::Checking;
                     return BoxOut::Check;
@@ -166,6 +167,21 @@ impl ClaudeTokenBox {
                 BoxOut::Stay
             }
         }
+    }
+
+    /// The key line: what the keys do here. `enter stores` shows once a token is pasted.
+    pub fn hint(&self) -> String {
+        if !self.local() {
+            return "r checks again · esc closes".into();
+        }
+        let mut h = String::from(
+            "c copies claude setup-token · r checks again · paste only (typing is off)",
+        );
+        if !self.field.is_empty() {
+            h.push_str(" · backspace clears · enter stores");
+        }
+        h.push_str(" · esc closes");
+        h
     }
 
     /// A paste: it fills the field on this Mac's board only. True when it was too long.
@@ -324,5 +340,34 @@ mod tests {
         assert!(b.elsewhere().contains("paste its token on mini"));
         // `r` still checks it (the check goes through the board proxy).
         assert_eq!(b.key(key(KeyCode::Char('r'))), BoxOut::Check);
+    }
+
+    #[test]
+    fn c_copies_only_on_this_macs_board_and_the_hints_say_so() {
+        let mut a = App::new();
+        a.computer = "mini".into();
+        let mut b = ClaudeTokenBox::open(&a);
+        b.state = ClaudeTokenState::Idle;
+        assert_eq!(b.key(key(KeyCode::Char('c'))), BoxOut::Stay);
+        assert_eq!(b.hint(), "r checks again · esc closes");
+        assert!(!b.hint().contains("claude setup-token"));
+        let a = App::new();
+        assert!(
+            ClaudeTokenBox::open(&a)
+                .hint()
+                .contains("c copies claude setup-token")
+        );
+    }
+
+    #[test]
+    fn enter_stores_is_in_the_hint_only_once_a_token_is_pasted() {
+        let a = App::new();
+        let mut b = ClaudeTokenBox::open(&a);
+        assert!(!b.hint().contains("enter stores"), "{}", b.hint());
+        assert!(b.hint().contains("r checks again") && b.hint().contains("esc closes"));
+        b.paste("tok-test");
+        assert!(b.hint().contains("enter stores"), "{}", b.hint());
+        b.key(key(KeyCode::Backspace));
+        assert!(!b.hint().contains("enter stores"), "{}", b.hint());
     }
 }

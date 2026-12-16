@@ -1,7 +1,7 @@
 //! The remove-project popup: its state and keys. No drawing, no I/O.
 
-use super::input::typable;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use super::line_input::LineInput;
+use crossterm::event::{KeyCode, KeyEvent};
 use serde_json::Value;
 
 /// The most characters the typed name holds.
@@ -31,7 +31,7 @@ pub struct RemoveBox {
     pub deletes: Vec<String>,
     pub keeps: Vec<String>,
     pub unfinished: Option<String>,
-    pub typed: String,
+    pub typed: LineInput,
     pub wrong: bool,
     pub state: RemoveState,
 }
@@ -59,7 +59,7 @@ impl RemoveBox {
             deletes: lines(v, "deletes"),
             keeps: lines(v, "keeps"),
             unfinished: v["unfinished"].as_str().map(super::actions::clean),
-            typed: String::new(),
+            typed: LineInput::new(),
             wrong: false,
             state: RemoveState::Asking,
         })
@@ -85,20 +85,59 @@ impl RemoveBox {
                 }
                 self.wrong = true;
             }
-            KeyCode::Backspace => {
-                self.typed.pop();
-                self.wrong = false;
+            _ => {
+                // one more character fits only below the cap
+                let before = self.typed.clone();
+                if self.typed.key(k) {
+                    if self.typed.chars().count() > MAX_TYPED {
+                        self.typed = before;
+                    }
+                    self.wrong = false;
+                }
             }
-            KeyCode::Char(c)
-                if !k.modifiers.contains(KeyModifiers::CONTROL)
-                    && typable(c)
-                    && self.typed.chars().count() < MAX_TYPED =>
-            {
-                self.typed.push(c);
-                self.wrong = false;
-            }
-            _ => {}
         }
         RemoveOut::None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyModifiers;
+
+    fn key(c: KeyCode) -> KeyEvent {
+        KeyEvent::new(c, KeyModifiers::NONE)
+    }
+
+    fn open() -> RemoveBox {
+        RemoveBox::from_preview(&serde_json::json!({"project": "bob", "confirm_code": "c1"}))
+            .unwrap()
+    }
+
+    #[test]
+    fn the_typed_name_inserts_at_the_cursor_and_confirms_when_exact() {
+        let mut b = open();
+        for c in "bb".chars() {
+            b.key(key(KeyCode::Char(c)));
+        }
+        b.key(key(KeyCode::Left));
+        b.key(key(KeyCode::Char('o')));
+        assert_eq!(b.typed, "bob");
+        assert_eq!(b.key(key(KeyCode::Enter)), RemoveOut::Confirm);
+        b.key(key(KeyCode::Home));
+        b.key(key(KeyCode::Delete));
+        assert_eq!(b.key(key(KeyCode::Enter)), RemoveOut::None);
+        assert!(b.wrong);
+        b.key(key(KeyCode::Char('x')));
+        assert!(!b.wrong);
+    }
+
+    #[test]
+    fn the_typed_name_stops_at_the_cap() {
+        let mut b = open();
+        for _ in 0..MAX_TYPED + 5 {
+            b.key(key(KeyCode::Char('a')));
+        }
+        assert_eq!(b.typed.chars().count(), MAX_TYPED);
     }
 }

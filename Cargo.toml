@@ -35,6 +35,7 @@ tokio-util = { version = "0.7.20", features = ["io"] }
 toml = "1.2.1"
 tower-http = { version = "0.7.1", features = ["fs"] }
 tui-term = "0.3.4"
+unicode-width = "0.2.3"
 vt100 = "0.16.2"
 
 [dev-dependencies]

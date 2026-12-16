@@ -12,6 +12,7 @@ use super::forms::{ContextsKnown, JumpBox, ProjectForm, TicketForm};
 use super::image_box::{ImageBox, Phase as ImagePhase};
 use super::input::{Action, Dir, KeyCtx, Mouse, key_action};
 use super::layout::{Layout, Part};
+use super::line_input::LineInput;
 use super::mcp_panel::{self, McpPanel, McpWhat, PanelOut};
 use super::pane::keys::{encode_key, encode_mouse, encode_paste};
 use super::pane::{Pane, PaneState, claims_size, clamp_size, next_conn};
@@ -228,7 +229,7 @@ pub enum Overlay {
     Ticket(Box<TicketForm>),
     Project(ProjectForm),
     Jump(JumpBox),
-    Search(String),
+    Search(LineInput),
     Keys,
     /// The GitHub token dialog.
     Token(TokenBox),
@@ -1519,8 +1520,20 @@ impl<A: ApiLike> Actor<A> {
             }
             return;
         }
+        // in a one-line text field a line break or a tab is a space, never `enter` or `tab`
+        // (which would save the form or leave the field)
+        let one_line = match &ui.overlay {
+            Some(
+                Overlay::Jump(_) | Overlay::Search(_) | Overlay::Project(_) | Overlay::Computer(_),
+            ) => true,
+            Some(Overlay::Remove(_)) => true,
+            Some(Overlay::Ticket(t)) => t.focus != super::forms::TicketField::Description,
+            Some(Overlay::Image(b)) => matches!(b.phase, ImagePhase::Armed { .. }),
+            _ => false,
+        };
         for c in text.chars() {
             let code = match c {
+                '\n' | '\r' | '\t' if one_line => crossterm::event::KeyCode::Char(' '),
                 '\n' | '\r' => crossterm::event::KeyCode::Enter,
                 '\t' => crossterm::event::KeyCode::Tab,
                 c => crossterm::event::KeyCode::Char(c),
@@ -1891,7 +1904,7 @@ impl<A: ApiLike> Actor<A> {
                     context: c,
                 });
             }
-            Action::Search => ui.overlay = Some(Overlay::Search(String::new())),
+            Action::Search => ui.overlay = Some(Overlay::Search(LineInput::new())),
             Action::Keys => ui.overlay = Some(Overlay::Keys),
             Action::Jump => ui.overlay = Some(Overlay::Jump(JumpBox::new(layout))),
             Action::Quit => ui.quit = true,

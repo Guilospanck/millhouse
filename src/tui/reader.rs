@@ -5,13 +5,14 @@
 
 use super::agents::{AgentKey, Agents};
 use super::layout::Part;
+use super::line_input::LineInput;
 use super::state::App;
 use super::steps::{RunRef, StepRow, StepState, run_time};
 use super::theme;
 use super::view::{FeedView, feed_lines};
 use crate::live::Event;
 use crate::transcripts::FORMAT_SHELL;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::text::Line;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
@@ -115,7 +116,7 @@ pub struct Reader {
     /// Rows of text on screen (set by the drawing).
     pub height: Cell<usize>,
     /// The search being typed.
-    pub typing: Option<String>,
+    pub typing: Option<LineInput>,
     pub query: String,
     nav: Cell<Option<Nav>>,
     /// The line of the current match and how many lines match (set by the drawing).
@@ -537,18 +538,16 @@ impl Reader {
             match k.code {
                 KeyCode::Esc => self.typing = None,
                 KeyCode::Enter => {
-                    self.query = self.typing.take().unwrap_or_default();
+                    self.query = self
+                        .typing
+                        .take()
+                        .map(|t| t.to_string())
+                        .unwrap_or_default();
                     self.nav.set(Some(Nav::First));
                 }
-                KeyCode::Backspace => {
-                    t.pop();
+                _ => {
+                    t.key(k);
                 }
-                KeyCode::Char(c)
-                    if !k.modifiers.contains(KeyModifiers::CONTROL) && !c.is_control() =>
-                {
-                    t.push(c);
-                }
-                _ => {}
             }
             return Out::Stay;
         }
@@ -564,7 +563,7 @@ impl Reader {
                 self.scroll.set(0);
             }
             KeyCode::Char('G') | KeyCode::End => self.pin_end.set(true),
-            KeyCode::Char('/') => self.typing = Some(String::new()),
+            KeyCode::Char('/') => self.typing = Some(LineInput::new()),
             KeyCode::Char('n') => self.nav.set(Some(Nav::Next)),
             KeyCode::Char('N') => self.nav.set(Some(Nav::Prev)),
             _ => {}

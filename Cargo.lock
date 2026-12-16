@@ -1621,6 +1621,7 @@ dependencies = [
  "tower",
  "tower-http 0.7.1",
  "tui-term",
+ "unicode-width",
  "vt100",
 ]
 

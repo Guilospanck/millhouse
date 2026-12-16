@@ -87,9 +87,9 @@ fn enter_submits_from_a_line_field_and_esc_cancels() {
 fn project_field_suggests_and_walks_the_list() {
     let mut f = TicketForm::new_ticket(vec!["alpha".into(), "beta".into()], None);
     f.focus = TicketField::Project;
-    f.key(code(KeyCode::Right));
+    f.key(code(KeyCode::Down));
     assert_eq!(f.project, "alpha");
-    f.key(code(KeyCode::Right));
+    f.key(code(KeyCode::Down));
     assert_eq!(f.project, "beta");
     f.project = "AL".into();
     assert_eq!(f.suggestions(), ["alpha"]);
@@ -677,7 +677,7 @@ fn project_form_asks_for_a_url_only_for_a_context_the_config_lacks() {
     // Tab visits the clone url only now
     f.key(code(KeyCode::Tab));
     assert_eq!(f.focus, ProjectField::Template);
-    f.key(code(KeyCode::Right)); // left/right do nothing in a text field
+    f.key(code(KeyCode::Right)); // in a text field they move the cursor
     f.key(code(KeyCode::Tab));
     assert_eq!(f.focus, ProjectField::Description);
     f.focus = ProjectField::Context;
@@ -747,4 +747,113 @@ fn new_ticket_starts_on_the_shown_or_the_only_project() {
     assert_eq!(f.project, "");
     let f = TicketForm::new_ticket(vec!["a".into(), "b".into()], Some("b"));
     assert_eq!(f.project, "b");
+}
+
+fn left(f: &mut TicketForm, n: usize) {
+    for _ in 0..n {
+        f.key(code(KeyCode::Left));
+    }
+}
+
+#[test]
+fn ticket_form_text_fields_insert_at_the_cursor() {
+    let mut f = TicketForm::new_ticket(vec!["alpha".into(), "beta".into()], None);
+    typ(&mut f, "Fix tle");
+    left(&mut f, 2);
+    typ(&mut f, "i");
+    assert_eq!(f.title, "Fix tile");
+    f.key(code(KeyCode::Home));
+    f.key(code(KeyCode::Delete));
+    assert_eq!(f.title, "ix tile");
+    f.key(code(KeyCode::Tab)); // project
+    typ(&mut f, "alha");
+    left(&mut f, 2);
+    typ(&mut f, "p");
+    assert_eq!(f.project, "alpha");
+    // up and down still walk the known projects
+    f.key(code(KeyCode::Down));
+    assert_eq!(f.project, "beta");
+    f.key(code(KeyCode::Tab)); // tags
+    typ(&mut f, "a,c");
+    left(&mut f, 1);
+    typ(&mut f, "b");
+    assert_eq!(f.tags, "a,bc");
+}
+
+#[test]
+fn ticket_form_priority_still_switches_with_left_and_right() {
+    let mut f = TicketForm::new_ticket(vec![], None);
+    f.focus = TicketField::Priority;
+    f.key(code(KeyCode::Right));
+    assert_eq!(f.priority, Priority::Low);
+    f.key(code(KeyCode::Left));
+    f.key(code(KeyCode::Left));
+    assert_eq!(f.priority, Priority::High);
+}
+
+#[test]
+fn project_form_text_fields_insert_at_the_cursor_and_choices_still_switch() {
+    let mut f = ProjectForm::new();
+    let typ = |f: &mut ProjectForm, s: &str| {
+        for c in s.chars() {
+            f.key(k(c));
+        }
+    };
+    typ(&mut f, "apl");
+    f.key(code(KeyCode::Left));
+    typ(&mut f, "p");
+    assert_eq!(f.name, "appl");
+    f.key(code(KeyCode::Tab)); // context
+    assert_eq!(f.focus, ProjectField::Context);
+    f.key(code(KeyCode::Right));
+    assert_eq!(f.context, Context::Work);
+    f.key(code(KeyCode::Tab)); // description
+    typ(&mut f, "hlo");
+    f.key(code(KeyCode::Left));
+    f.key(code(KeyCode::Left));
+    typ(&mut f, "e");
+    f.key(code(KeyCode::Right));
+    f.key(code(KeyCode::Right));
+    typ(&mut f, "!");
+    assert_eq!(f.description, "helo!");
+    f.key(code(KeyCode::Tab)); // repository
+    assert_eq!(f.focus, ProjectField::RepoUrl);
+    typ(&mut f, "u/b");
+    f.key(code(KeyCode::Left));
+    f.key(code(KeyCode::Left));
+    typ(&mut f, "x");
+    assert_eq!(f.repo_url, "ux/b");
+    f.repo_url.clear();
+    f.key(code(KeyCode::Tab)); // visibility
+    assert_eq!(f.focus, ProjectField::Visibility);
+    f.key(code(KeyCode::Left));
+    assert!(f.public);
+    f.key(code(KeyCode::Tab)); // toolchains
+    typ(&mut f, "go zig");
+    f.key(ctrl('w'));
+    assert_eq!(f.toolchains, "go ");
+}
+
+fn ctrl(c: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+}
+
+#[test]
+fn jump_box_inserts_at_the_cursor_and_keeps_home_end_for_the_list() {
+    let a = app();
+    let mut j = JumpBox::default();
+    for c in "t-003".chars() {
+        j.key(k(c), &a);
+    }
+    j.key(code(KeyCode::Left), &a);
+    j.key(k('9'), &a);
+    assert_eq!(j.query, "t-0093");
+    j.key(ctrl('a'), &a);
+    j.key(k('x'), &a);
+    assert_eq!(j.query, "xt-0093");
+    // home and end move the selection, as before
+    j.key(code(KeyCode::End), &a);
+    j.key(code(KeyCode::Home), &a);
+    assert_eq!(j.sel, 0);
+    assert_eq!(j.query.cursor(), 1);
 }

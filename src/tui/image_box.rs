@@ -9,7 +9,7 @@
 //! goes back to the answers.
 
 use super::actions::clean;
-use super::input::typable;
+use super::line_input::LineInput;
 use crate::ticket::{Status, Ticket};
 use crate::toolchains::IMAGE_KIND;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -38,7 +38,7 @@ pub enum Phase {
     /// `d` armed the delete: the sandbox's name is being typed (`wrong`: enter was pressed
     /// on another name).
     Armed {
-        typed: String,
+        typed: LineInput,
         wrong: bool,
     },
     /// The answer is on its way.
@@ -312,7 +312,7 @@ impl ImageBox {
                         } else {
                             self.error = None;
                             self.phase = Phase::Armed {
-                                typed: String::new(),
+                                typed: LineInput::new(),
                                 wrong: false,
                             };
                         }
@@ -343,19 +343,16 @@ impl ImageBox {
                 }
                 *wrong = true;
             }
-            KeyCode::Backspace => {
-                typed.pop();
-                *wrong = false;
+            _ => {
+                // one more character fits only below the cap (a paste is cut at it)
+                let before = typed.clone();
+                if typed.key(k) {
+                    if typed.chars().count() > MAX_TYPED {
+                        *typed = before;
+                    }
+                    *wrong = false;
+                }
             }
-            KeyCode::Char(c)
-                if !k.modifiers.contains(KeyModifiers::CONTROL)
-                    && typable(c)
-                    && typed.chars().count() < MAX_TYPED =>
-            {
-                typed.push(c);
-                *wrong = false;
-            }
-            _ => {}
         }
         Out::None
     }
@@ -368,7 +365,7 @@ impl ImageBox {
         };
         let mut v = vec![
             format!("type {} and enter to delete it:", self.sandbox),
-            format!("> {typed}"),
+            format!("> {}", typed.with_cursor()),
         ];
         if *wrong {
             v.push(format!("that is not {}", self.sandbox));
@@ -534,6 +531,22 @@ mod tests {
     }
 
     #[test]
+    fn the_typed_sandbox_name_inserts_at_the_cursor() {
+        let mut b = ImageBox::from_preview(&preview(true)).unwrap();
+        b.key(key(KeyCode::Char('d')));
+        typed(&mut b, "mh-pbob");
+        for _ in 0..3 {
+            b.key(key(KeyCode::Left));
+        }
+        typed(&mut b, "-");
+        assert!(matches!(&b.phase, Phase::Armed { typed, .. } if typed == "mh-p-bob"));
+        assert_eq!(
+            b.key(key(KeyCode::Enter)),
+            Out::Confirm("delete and recreate".into())
+        );
+    }
+
+    #[test]
     fn d_only_arms_the_delete_and_the_typed_sandbox_name_confirms_it() {
         let mut b = ImageBox::from_preview(&preview(true)).unwrap();
         // A stray `d` (the box opens by itself) sends nothing.
@@ -541,7 +554,7 @@ mod tests {
         assert_eq!(
             b.phase,
             Phase::Armed {
-                typed: String::new(),
+                typed: LineInput::new(),
                 wrong: false
             }
         );

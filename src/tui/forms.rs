@@ -1,8 +1,8 @@
 //! Forms and the jump box: their fields, editing, validation and what they send. No drawing, no I/O.
 
 use super::editor::{Editor, EditorOut};
-use super::input::typable;
 use super::layout::{Layout, Part};
+use super::line_input::LineInput;
 use super::state::App;
 use crate::store::{NewTicket, TicketPatch};
 use crate::ticket::{Context, Priority, Status, Ticket};
@@ -32,22 +32,10 @@ pub enum FormOut {
     Submit,
 }
 
-/// Plain text typing: a character appends, backspace removes. True when the key was text.
-pub fn type_text(s: &mut String, k: KeyEvent) -> bool {
-    if k.modifiers
-        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
-    {
-        return false;
-    }
-    match k.code {
-        KeyCode::Char(c) if typable(c) => s.push(c),
-        KeyCode::Char(_) => {}
-        KeyCode::Backspace => {
-            s.pop();
-        }
-        _ => return false,
-    }
-    true
+/// Plain text typing: a character inserts at the cursor, the cursor keys move it and
+/// backspace/delete remove (see [`LineInput`]). True when the key was text.
+pub fn type_text(s: &mut LineInput, k: KeyEvent) -> bool {
+    s.key(k)
 }
 
 fn cycle<T: Copy + PartialEq>(all: &[T], cur: T, forward: bool) -> T {
@@ -121,9 +109,9 @@ pub struct TicketForm {
     /// The token of this form's last save: its answer is matched to this form by it, so
     /// the answer of a form closed with `esc` never lands in another one.
     pub sent: u64,
-    pub title: String,
-    pub project: String,
-    pub tags: String,
+    pub title: LineInput,
+    pub project: LineInput,
+    pub tags: LineInput,
     pub desc: Editor,
     pub priority: Priority,
     pub focus: TicketField,
@@ -139,14 +127,14 @@ impl TicketForm {
             error: None,
             sending: false,
             sent: 0,
-            title: String::new(),
+            title: LineInput::new(),
             // the project the board shows, else the only one there is
             project: match (project, projects.as_slice()) {
-                (Some(p), _) => p.to_string(),
-                (None, [only]) => only.clone(),
-                _ => String::new(),
+                (Some(p), _) => p.into(),
+                (None, [only]) => only.as_str().into(),
+                _ => LineInput::new(),
             },
-            tags: String::new(),
+            tags: LineInput::new(),
             desc: Editor::new(),
             priority: Priority::default(),
             focus: TicketField::Title,
@@ -162,9 +150,9 @@ impl TicketForm {
             error: None,
             sending: false,
             sent: 0,
-            title: t.title.clone().unwrap_or_default(),
-            project: t.project.clone().unwrap_or_default(),
-            tags: t.tags.join(", "),
+            title: t.title.clone().unwrap_or_default().into(),
+            project: t.project.clone().unwrap_or_default().into(),
+            tags: t.tags.join(", ").into(),
             desc: Editor::with_text(&t.description),
             priority: t.priority,
             focus: TicketField::Title,
@@ -260,7 +248,7 @@ impl TicketForm {
         if self.projects.is_empty() {
             return;
         }
-        let i = self.projects.iter().position(|p| *p == self.project);
+        let i = self.projects.iter().position(|p| self.project == *p);
         let n = self.projects.len();
         let next = match (i, fw) {
             (Some(i), true) => (i + 1) % n,
@@ -268,7 +256,7 @@ impl TicketForm {
             (None, true) => 0,
             (None, false) => n - 1,
         };
-        self.project = self.projects[next].clone();
+        self.project = self.projects[next].clone().into();
     }
 
     fn tag_list(&self) -> Vec<String> {
@@ -367,20 +355,20 @@ const PROJECT_FIELDS: [ProjectField; 7] = [
 #[derive(Debug, Clone)]
 pub struct ProjectForm {
     pub error: Option<String>,
-    pub name: String,
+    pub name: LineInput,
     pub context: Context,
-    pub description: String,
-    pub repo_url: String,
+    pub description: LineInput,
+    pub repo_url: LineInput,
     pub public: bool,
     /// Toolchain ids, separated by commas or spaces; empty detects them (an existing
     /// repository) or leaves them out (a new, empty one).
-    pub toolchains: String,
+    pub toolchains: LineInput,
     pub focus: ProjectField,
     /// What this computer's server said about contexts (`GET /api/contexts`); `None` until it
     /// answers, and then nothing is asked beyond the form's own fields.
     pub known: Option<ContextsKnown>,
     /// The clone URL for a context the config lacks (prefilled from `known`).
-    pub template: String,
+    pub template: LineInput,
 }
 
 /// The server's answer to `GET /api/contexts`.
@@ -423,15 +411,15 @@ impl ProjectForm {
     pub fn new() -> ProjectForm {
         ProjectForm {
             error: None,
-            name: String::new(),
+            name: LineInput::new(),
             context: Context::Personal,
-            description: String::new(),
-            repo_url: String::new(),
+            description: LineInput::new(),
+            repo_url: LineInput::new(),
             public: false,
-            toolchains: String::new(),
+            toolchains: LineInput::new(),
             focus: ProjectField::Name,
             known: None,
-            template: String::new(),
+            template: LineInput::new(),
         }
     }
 
@@ -454,7 +442,7 @@ impl ProjectForm {
             && self.template.is_empty()
             && let Some(k) = &self.known
         {
-            self.template = k.default_template.clone();
+            self.template = k.default_template.as_str().into();
         }
     }
 
@@ -954,7 +942,7 @@ pub fn commands(app: &App, layout: &Layout) -> Vec<(Section, String, JumpCmd)> {
 
 #[derive(Debug, Clone, Default)]
 pub struct JumpBox {
-    pub query: String,
+    pub query: LineInput,
     pub sel: usize,
     /// The first row of the list that is shown (the list is `SHOWN` rows high).
     pub top: usize,
