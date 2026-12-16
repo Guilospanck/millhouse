@@ -28,7 +28,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put as put_route};
 use axum::{Json, Router};
 use futures_util::SinkExt;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -566,6 +566,12 @@ pub fn router_with_remotes(
                 )),
         )
         .route(
+            "/contexts/{name}/field",
+            put_route(put_context_field).layer(DefaultBodyLimit::max(
+                crate::config::MAX_CONTEXT_TEXT_BYTES + 4096,
+            )),
+        )
+        .route(
             "/projects/{name}",
             delete(remove_project).layer(DefaultBodyLimit::max(4096)),
         )
@@ -896,6 +902,65 @@ async fn put_context(
     }
     let p = projects_of(&s)?;
     match p.edit_context(&name, &b.text) {
+        Ok(_) => {}
+        Err(crate::projects::ProjectError::Invalid(m)) => {
+            return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, m));
+        }
+        Err(e) => return Err(e.into()),
+    }
+    let v = p.context_view(&name).await?;
+    Ok(Json(v).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContextFieldBody {
+    field: String,
+    /// A string (`repo_url_template`, `image`), a list of strings (`providers`,
+    /// `toolchains`) or a whole number (`stage_max_secs`); `null` removes the key.
+    value: serde_json::Value,
+}
+
+/// The TOML value for a JSON one of a context field; `None` for `null`.
+fn context_field_value(v: &serde_json::Value) -> Result<Option<toml::Value>, ApiError> {
+    use serde_json::Value as J;
+    let bad = |m: &str| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, m.to_string());
+    Ok(match v {
+        J::Null => None,
+        J::String(s) => Some(toml::Value::String(s.clone())),
+        J::Number(n) => Some(toml::Value::Integer(
+            n.as_u64()
+                .and_then(|n| i64::try_from(n).ok())
+                .ok_or_else(|| bad("the value is not a whole number of at least 0"))?,
+        )),
+        J::Array(a) => Some(toml::Value::Array(
+            a.iter()
+                .map(|x| match x {
+                    J::String(s) => Ok(toml::Value::String(s.clone())),
+                    _ => Err(bad("a list holds only text")),
+                })
+                .collect::<Result<_, _>>()?,
+        )),
+        _ => return Err(bad("the value is text, a list of text, a number or null")),
+    })
+}
+
+/// `PUT /api/contexts/<name>/field` (body `{"field": "image", "value": "..."}`): set one
+/// setting of the table, the rest of the file untouched, through the same checks as a
+/// table edit. An empty list of `toolchains` or a null value removes the key. 422 for a
+/// value the check refuses (nothing is written).
+async fn put_context_field(
+    State(s): State<AppState>,
+    ApiPath(name): ApiPath<String>,
+    ApiJson(b): ApiJson<ContextFieldBody>,
+) -> Result<Response, ApiError> {
+    context_name(&name)?;
+    let mut value = context_field_value(&b.value)?;
+    if b.field == "toolchains" && matches!(&value, Some(toml::Value::Array(a)) if a.is_empty()) {
+        value = None;
+    }
+    let p = projects_of(&s)?;
+    match p.edit_context_field(&name, &b.field, value.as_ref()) {
         Ok(_) => {}
         Err(crate::projects::ProjectError::Invalid(m)) => {
             return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, m));

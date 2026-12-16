@@ -92,6 +92,13 @@ pub trait ApiLike {
     async fn context(&self, name: &str) -> Result<Value, ApiErr>;
     /// Replace the context's table with `text`.
     async fn save_context(&self, name: &str, text: &str) -> Result<Value, ApiErr>;
+    /// Set one setting of the context's table.
+    async fn save_context_field(
+        &self,
+        name: &str,
+        field: &str,
+        value: &Value,
+    ) -> Result<Value, ApiErr>;
     /// Remove the context's table.
     async fn remove_context(&self, name: &str) -> Result<Value, ApiErr>;
     async fn refresh_agent_setup(&self, project: &str) -> Result<Vec<Value>, ApiErr>;
@@ -158,6 +165,14 @@ impl ApiLike for Api {
     }
     async fn save_context(&self, name: &str, text: &str) -> Result<Value, ApiErr> {
         Api::save_context(self, name, text).await
+    }
+    async fn save_context_field(
+        &self,
+        name: &str,
+        field: &str,
+        value: &Value,
+    ) -> Result<Value, ApiErr> {
+        Api::save_context_field(self, name, field, value).await
     }
     async fn remove_context(&self, name: &str) -> Result<Value, ApiErr> {
         Api::remove_context(self, name).await
@@ -475,6 +490,12 @@ pub enum Call {
         name: String,
         text: String,
     },
+    /// `enter` on a setting typed in place in the details.
+    SaveContextField {
+        name: String,
+        field: String,
+        value: Value,
+    },
     /// `enter` in the view's add field.
     AddContext {
         name: String,
@@ -543,6 +564,10 @@ pub async fn run_call<A: ApiLike>(api: &A, call: &Call) -> Result<CallOk, ApiErr
         Call::SaveContext { name, text, .. } => {
             api.save_context(name, text).await.map(CallOk::Value)
         }
+        Call::SaveContextField { name, field, value } => api
+            .save_context_field(name, field, value)
+            .await
+            .map(CallOk::Value),
         Call::AddContext { name, template } => {
             api.add_context(name, template).await.map(CallOk::Value)
         }
@@ -847,6 +872,30 @@ pub fn called(
             },
             Ok(_) => app.set_flash("the context could not be read", now),
             Err(e) => app.set_flash(clean(&e.message), now),
+        },
+        (Call::SaveContextField { name, .. }, r) => match r {
+            Ok(_) => {
+                if let Some(Overlay::Contexts(b)) = ui.overlay.as_mut() {
+                    b.phase = ContextsPhase::Waiting("reading…".into());
+                    b.last_input = None;
+                }
+                app.set_flash(
+                    format!("context {name} saved: live at once, for the next run"),
+                    now,
+                );
+                ask(app, ui, Call::ContextsBox);
+            }
+            // the typed text comes back under the field with the server's reason
+            Err(e) => match ui.overlay.as_mut() {
+                Some(Overlay::Contexts(b)) => {
+                    let input = b.last_input.take().unwrap_or_default();
+                    b.phase = ContextsPhase::Editing {
+                        input,
+                        error: Some(clean(&e.message)),
+                    };
+                }
+                _ => app.set_flash(clean(&e.message), now),
+            },
         },
         (Call::AddContext { name, .. }, r) => match r {
             Ok(_) => {

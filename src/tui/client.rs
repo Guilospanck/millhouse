@@ -834,6 +834,28 @@ impl Api {
         self.get(&format!("/api/contexts/{name}")).await
     }
 
+    /// Set one setting of the context (`field`: a key of its table; `value`: text, a list of
+    /// text, a number or null); a value the server's check refuses comes back as the error
+    /// (status 422), its reason as the message.
+    pub async fn save_context_field(
+        &self,
+        name: &str,
+        field: &str,
+        value: &Value,
+    ) -> Result<Value, ApiErr> {
+        if !file_name_ok(name) {
+            return Err(ApiErr::local(format!("not a context name: {name}")));
+        }
+        let body = serde_json::json!({ "field": field, "value": value });
+        self.call(
+            reqwest::Method::PUT,
+            &format!("/api/contexts/{name}/field"),
+            Some(&body),
+            CALL_WAIT,
+        )
+        .await
+    }
+
     /// Replace the context's table with `text`; a text the server's check refuses comes
     /// back as the error (status 422), its reason as the message.
     pub async fn save_context(&self, name: &str, text: &str) -> Result<Value, ApiErr> {

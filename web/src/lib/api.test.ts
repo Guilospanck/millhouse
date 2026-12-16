@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 vi.mock('./token', () => ({ getToken: () => 'tok' }))
 
 import {
-  answerTicket, checkClaudeToken, deleteContext, getContext, putContext, getCostToday, storeClaudeToken, getPlan, getPlaybook, getUsage, handBack, paneImage, putPlaybook,
+  answerTicket, checkClaudeToken, deleteContext, getContext, putContext, putContextField, getCostToday, storeClaudeToken, getPlan, getPlaybook, getUsage, handBack, paneImage, putPlaybook,
   queue, refreshAgentSetup, removalPreview, removeProject, setAskBefore, setStatus, unqueue,
 } from './api'
 import { chooseComputer } from './computer'
@@ -43,6 +43,11 @@ describe('api client', () => {
     expect(c.url).toBe('/api/contexts/work')
     expect(c.init.method).toBe('PUT')
     expect(JSON.parse(c.init.body as string)).toEqual({ text: '[contexts.work]\n' })
+    await putContextField('work', 'image', 'x:1')
+    c = lastCall()
+    expect(c.url).toBe('/api/contexts/work/field')
+    expect(c.init.method).toBe('PUT')
+    expect(JSON.parse(c.init.body as string)).toEqual({ field: 'image', value: 'x:1' })
     await deleteContext('work')
     c = lastCall()
     expect(c.url).toBe('/api/contexts/work')

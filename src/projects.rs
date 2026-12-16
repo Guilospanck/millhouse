@@ -1319,6 +1319,31 @@ impl Projects {
         Ok(c)
     }
 
+    /// Sets one field of `[contexts.<name>]` (`None` removes it; see
+    /// [`crate::config::edit_context_field`]) and makes it live.
+    pub fn edit_context_field(
+        &self,
+        name: &str,
+        field: &str,
+        value: Option<&toml::Value>,
+    ) -> Result<ContextConfig, ProjectError> {
+        let _g = self
+            .inner
+            .config_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.inner.contexts.get(name).is_none() {
+            return Err(ProjectError::NotFound(format!(
+                "this computer's config has no [contexts.{name}]"
+            )));
+        }
+        let c = crate::config::edit_context_field(&self.inner.home, name, field, value)
+            .map_err(context_error)?;
+        self.inner.contexts.insert(name, c.clone());
+        self.changed();
+        Ok(c)
+    }
+
     /// Removes `[contexts.<name>]` when no project uses it.
     pub async fn remove_context(&self, name: &str) -> Result<(), ProjectError> {
         let used = self.projects_by_context().await;

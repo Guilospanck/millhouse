@@ -3102,6 +3102,65 @@ repo_url_template = "https://github.com/acme/{project}.git"
             "https://github.com/me/{project}.git"
         );
 
+        // one field: only that key changes; a refused value is a 422 and writes nothing
+        let field = |name: &str, f: &str, v: serde_json::Value| {
+            json_req(
+                "PUT",
+                &format!("/api/contexts/{name}/field"),
+                serde_json::json!({"field": f, "value": v}),
+            )
+        };
+        let (s, v) = send_json(
+            &a.app,
+            field("personal", "image", serde_json::json!("two:2")),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["image"], "two:2");
+        assert_eq!(v["stage_max_secs"], 600);
+        let after = std::fs::read_to_string(home.join("config.toml")).unwrap();
+        assert!(
+            after.contains("image = \"two:2\"") && after.ends_with("# tail\n"),
+            "{after}"
+        );
+        let (s, v) = send_json(
+            &a.app,
+            field("personal", "stage_max_secs", serde_json::Value::Null),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert!(v["stage_max_secs"].is_null());
+        let (s, v) = send_json(
+            &a.app,
+            field("personal", "toolchains", serde_json::json!(["go"])),
+        )
+        .await;
+        assert_eq!(
+            (s, &v["toolchains"]),
+            (StatusCode::OK, &serde_json::json!(["go"]))
+        );
+        let kept = std::fs::read_to_string(home.join("config.toml")).unwrap();
+        for (f, val) in [
+            ("repo_url_template", serde_json::json!("nope")),
+            ("providers", serde_json::json!([])),
+            ("stage_max_secs", serde_json::json!(0)),
+            ("image", serde_json::json!(5.5)),
+            ("name", serde_json::json!("x")),
+        ] {
+            let (s, v) = send_json(&a.app, field("personal", f, val)).await;
+            assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{f}: {v}");
+            assert!(v["error"].as_str().is_some_and(|e| !e.is_empty()));
+        }
+        let (s, _) = send_json(&a.app, field("work", "image", serde_json::json!("x"))).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        let (s, _) = send_json(&a.app, field("a.b", "image", serde_json::json!("x"))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            std::fs::read_to_string(home.join("config.toml")).unwrap(),
+            kept
+        );
+        let text = kept;
+
         for (name, text, code) in [
             (
                 "personal",

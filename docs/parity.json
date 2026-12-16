@@ -350,7 +350,7 @@
     {
       "action": "Contexts",
       "web": "other",
-      "how": "the jump box's contexts: the contexts box (e edits a table in a text box, a adds, x removes)",
+      "how": "the jump box's contexts: a list of contexts, enter opens one with a row per setting edited in place (enter saves, esc cancels), e edits the table as text, a adds a missing one, x removes an unused one when there are two",
       "where": "web/src/lib/ContextsBox.svelte"
     }
   ],

@@ -1073,11 +1073,48 @@ async fn ensure_context(name: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Why `millhouse context add <name>` does not go on: the config has that context already
+/// (`have` lists the ones it has), or the name is not one a context takes.
+fn context_add_refusal(name: &str, have: &[String]) -> Option<String> {
+    if have.iter().any(|h| h == name) {
+        let missing: Vec<&str> = config::CONTEXT_NAMES
+            .into_iter()
+            .filter(|n| !have.iter().any(|h| h == n))
+            .collect();
+        return Some(if missing.is_empty() {
+            format!(
+                "this computer's config has [contexts.{name}] already, and both personal and work exist: nothing to add (edit one with the contexts view)"
+            )
+        } else {
+            format!(
+                "this computer's config has [contexts.{name}] already: only {} can be added",
+                missing.join(" and ")
+            )
+        });
+    }
+    if !config::CONTEXT_NAMES.contains(&name) {
+        return Some(format!("the context is personal or work, not {name:?}"));
+    }
+    None
+}
+
 async fn context(command: ContextCmd) -> std::io::Result<ExitCode> {
     let ContextCmd::Add {
         name,
         repo_url_template,
     } = command;
+    let have = call_server("GET", "/api/contexts", None, ANSWER_WAIT).await?;
+    let have: Vec<String> = have["contexts"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(why) = context_add_refusal(&name, &have) {
+        return Err(std::io::Error::other(why));
+    }
     call_server(
         "POST",
         "/api/contexts",
@@ -1719,6 +1756,20 @@ async fn run_main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn context_add_refuses_a_name_the_config_has_and_names_the_missing_one() {
+        let have = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let m = super::context_add_refusal("personal", &have(&["personal"])).unwrap();
+        assert!(m.contains("already") && m.contains("only work"), "{m}");
+        let m = super::context_add_refusal("work", &have(&["personal", "work"])).unwrap();
+        assert!(m.contains("nothing to add"), "{m}");
+        assert!(super::context_add_refusal("play", &have(&["personal"])).is_some());
+        assert_eq!(
+            super::context_add_refusal("work", &have(&["personal"])),
+            None
+        );
+    }
+
     #[test]
     fn the_context_prompt_takes_the_default_or_what_was_typed() {
         let d = "https://github.com/octo/{project}.git";

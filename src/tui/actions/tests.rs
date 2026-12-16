@@ -110,6 +110,15 @@ impl ApiLike for &Fake {
         self.log(format!("save_context {name} {text}"))?;
         Ok(json!({"name": name, "text": text, "editable": true}))
     }
+    async fn save_context_field(
+        &self,
+        name: &str,
+        field: &str,
+        value: &Value,
+    ) -> Result<Value, ApiErr> {
+        self.log(format!("save_context_field {name} {field} {value}"))?;
+        Ok(json!({"name": name}))
+    }
     async fn remove_context(&self, name: &str) -> Result<Value, ApiErr> {
         self.log(format!("remove_context {name}"))?;
         Ok(json!({"removed": name}))
@@ -4831,17 +4840,13 @@ async fn a_context_is_removed_after_a_confirm_and_never_while_a_project_uses_it(
     two_contexts(&f);
     f.act(Action::Contexts).await;
     settle(&mut f).await;
-    // personal is used by app
+    // personal is used by app: x does nothing
     f.key(KeyCode::Char('x')).await;
     assert!(f.fake.calls().is_empty());
     let Some(Overlay::Contexts(b)) = &f.ui.overlay else {
         panic!()
     };
-    assert!(
-        b.message
-            .as_deref()
-            .is_some_and(|m| m.contains("used by app"))
-    );
+    assert_eq!(b.phase, ContextsPhase::Viewing);
     f.key(KeyCode::Char('j')).await;
     f.key(KeyCode::Char('x')).await;
     f.key(KeyCode::Char('y')).await;
@@ -4869,4 +4874,44 @@ async fn a_context_is_added_from_the_view_with_the_url_prefilled() {
         ["add_context work https://github.com/me/{project}.git"]
     );
     assert!(f.flash().is_some_and(|m| m.contains("context work added")));
+}
+
+#[tokio::test]
+async fn a_field_typed_in_place_is_saved_and_a_refusal_keeps_the_text_under_the_field() {
+    let mut f = fix();
+    two_contexts(&f);
+    f.act(Action::Contexts).await;
+    settle(&mut f).await;
+    f.key(KeyCode::Char('j')).await;
+    f.key(KeyCode::Enter).await;
+    f.key(KeyCode::Char('j')).await;
+    f.key(KeyCode::Enter).await;
+    for c in "-x".chars() {
+        f.key(KeyCode::Char(c)).await;
+    }
+    f.key(KeyCode::Enter).await;
+    settle(&mut f).await;
+    settle(&mut f).await;
+    assert_eq!(
+        f.fake.calls(),
+        ["save_context_field work image \"claude-code:latest-x\""]
+    );
+    assert!(f.flash().is_some_and(|m| m.contains("context work saved")));
+    let Some(Overlay::Contexts(b)) = &f.ui.overlay else {
+        panic!()
+    };
+    assert!(b.details && b.phase == ContextsPhase::Viewing);
+    // a refusal: the typed text and the reason stay in the field
+    f.fake.fail_with(Some(422), "image is empty");
+    f.key(KeyCode::Enter).await;
+    f.key(KeyCode::Char('!')).await;
+    f.key(KeyCode::Enter).await;
+    settle(&mut f).await;
+    let Some(Overlay::Contexts(b)) = &f.ui.overlay else {
+        panic!()
+    };
+    assert!(
+        matches!(&b.phase, ContextsPhase::Editing { input, error: Some(e) }
+        if input == "claude-code:latest!" && e == "image is empty")
+    );
 }

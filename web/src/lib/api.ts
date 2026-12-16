@@ -61,6 +61,13 @@ export const putContext = (name: string, text: string) =>
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ text }),
   })
+/** Set one setting of the context (422 carries the check's reason); null removes it. */
+export const putContextField = (name: string, field: string, value: string | string[] | number | null) =>
+  json<ContextView>(`/api/contexts/${enc(name)}/field`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ field, value }),
+  })
 /** Remove the context's table (the server refuses while a project uses it). */
 export const deleteContext = (name: string) =>
   json<{ removed: string }>(`/api/contexts/${enc(name)}`, { method: 'DELETE' })

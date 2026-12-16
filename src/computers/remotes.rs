@@ -992,6 +992,7 @@ pub fn allowed(method: &Method, segs: &[String]) -> bool {
         (&["tickets", "*", "*", "attachments", "*"], "GET DELETE"),
         (&["contexts"], "GET POST"),
         (&["contexts", "*"], "GET PUT DELETE"),
+        (&["contexts", "*", "field"], "PUT"),
         (&["projects"], "GET POST"),
         (&["projects", "existing"], "POST"),
         (&["projects", "*"], "DELETE"),
@@ -1154,6 +1155,8 @@ mod tests {
         assert!(upstream_path(&Method::GET, "contexts").is_some());
         assert!(upstream_path(&Method::GET, "contexts/work").is_some());
         assert!(upstream_path(&Method::PUT, "contexts/work").is_some());
+        assert!(upstream_path(&Method::PUT, "contexts/work/field").is_some());
+        assert!(upstream_path(&Method::GET, "contexts/work/field").is_none());
         assert!(upstream_path(&Method::DELETE, "contexts/work").is_some());
         assert!(upstream_path(&Method::PUT, "contexts").is_none());
         assert!(upstream_path(&Method::POST, "contexts/work").is_none());

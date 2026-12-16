@@ -594,45 +594,45 @@ fn refused_lines(error: &str, confirm_discard: bool, w: usize) -> Vec<Line<'stat
     v
 }
 
-/// The contexts view: one line per context, the selected one with its settings and the
-/// projects using it, what a change means, then the keys (or the add field, or the
-/// removal question).
+/// The contexts view: the list (a line per context), or the details of the selected one
+/// (a row per setting), then the keys that work now (or the add field, or the removal
+/// question).
 fn contexts_lines(b: &ContextsBox, w: usize) -> Vec<Line<'static>> {
     let mut v = Vec::new();
-    for (i, r) in b.rows.iter().enumerate() {
-        let at = i == b.cursor;
-        let style = if at {
-            theme::bold(theme::BRIGHT)
-        } else {
-            theme::text()
-        };
-        v.push(Line::styled(
-            format!("{} {}", if at { ">" } else { " " }, r.name),
-            style,
-        ));
-        if at {
-            for d in contexts_box::detail_lines(r) {
-                for l in wrap_hard(&d, w.saturating_sub(2), "    ") {
-                    v.push(Line::styled(format!("  {l}"), theme::text()));
+    faint_wrapped(&mut v, contexts_box::TITLE_NOTE, w);
+    v.push(Line::raw(""));
+    match b.selected().filter(|_| b.details) {
+        Some(r) => context_details(&mut v, b, r, w),
+        None => {
+            for (i, r) in b.rows.iter().enumerate() {
+                let at = i == b.cursor;
+                let style = if at {
+                    theme::bold(theme::BRIGHT)
+                } else {
+                    theme::text()
+                };
+                let text = format!(
+                    "{} {}  {}",
+                    if at { ">" } else { " " },
+                    r.name,
+                    r.used_short()
+                );
+                for l in wrap_hard(&text, w, "    ") {
+                    v.push(Line::styled(l, style));
                 }
+            }
+            if b.rows.is_empty() {
+                v.push(Line::styled("no contexts in the config", theme::faint()));
             }
         }
     }
-    if b.rows.is_empty() {
-        v.push(Line::styled("no contexts in the config", theme::faint()));
-    }
-    v.push(Line::raw(""));
-    faint_wrapped(&mut v, &format!("config: {}", b.config_path), w);
-    if !b.applies.is_empty() {
-        faint_wrapped(&mut v, &b.applies, w);
-    }
     if let Some(m) = &b.message {
+        v.push(Line::raw(""));
         v.extend(rows(m, w, "", theme::fg(theme::NEEDS_YOU)));
     }
+    v.push(Line::raw(""));
     match &b.phase {
-        ContextsPhase::Viewing => v.push(keys_line(contexts_box::HINT)),
         ContextsPhase::Adding { name, field } => {
-            v.push(Line::raw(""));
             v.push(Line::styled(
                 format!("clone URL for the new {name} context"),
                 theme::faint(),
@@ -641,15 +641,78 @@ fn contexts_lines(b: &ContextsBox, w: usize) -> Vec<Line<'static>> {
                 Span::styled("url  ", theme::faint()),
                 Span::styled(field.window(w.saturating_sub(5)), theme::text()),
             ]));
-            v.push(keys_line("enter adds it · esc cancels"));
+            v.extend(keys_lines(&b.hint(), w));
         }
-        ContextsPhase::ConfirmRemove(name) => v.push(Line::styled(
-            format!("remove [contexts.{name}] from config.toml? y/n"),
+        ContextsPhase::ConfirmRemove(name) => v.extend(rows(
+            &format!("remove [contexts.{name}] from config.toml? y/n"),
+            w,
+            "",
             theme::fg(theme::NEEDS_YOU),
         )),
         ContextsPhase::Waiting(t) => v.push(Line::styled(t.clone(), theme::faint())),
+        _ => v.extend(keys_lines(&b.hint(), w)),
     }
     v
+}
+
+/// The rows of one context: name, its settings (the cursor on an editable one, which is
+/// typed in place while editing), the projects using it and the file.
+fn context_details(v: &mut Vec<Line<'static>>, b: &ContextsBox, r: &contexts_box::Row, w: usize) {
+    const LABEL: usize = 14;
+    let room = w.saturating_sub(2 + LABEL).max(8);
+    let row = |v: &mut Vec<Line<'static>>, mark: &str, label: &str, value: &str, style| {
+        for (i, l) in wrap_hard(value, room, "").into_iter().enumerate() {
+            let (m, lab) = if i == 0 {
+                (mark, format!("{label:<LABEL$}"))
+            } else {
+                ("  ", " ".repeat(LABEL))
+            };
+            v.push(Line::from(vec![
+                Span::styled(m.to_string(), theme::bold(theme::BRIGHT)),
+                Span::styled(lab, theme::faint()),
+                Span::styled(l, style),
+            ]));
+        }
+    };
+    row(v, "  ", "name", &r.name, theme::faint());
+    for (i, (_, label, help)) in contexts_box::FIELDS.iter().enumerate() {
+        let at = i == b.field;
+        match &b.phase {
+            ContextsPhase::Editing { input, error } if at => {
+                v.push(Line::from(vec![
+                    Span::styled("> ", theme::bold(theme::BRIGHT)),
+                    Span::styled(format!("{label:<LABEL$}"), theme::faint()),
+                    Span::styled(input.window(room), theme::bright()),
+                ]));
+                if let Some(e) = error {
+                    for l in wrap_hard(e, room, "") {
+                        v.push(Line::styled(
+                            format!("{}{l}", " ".repeat(2 + LABEL)),
+                            theme::fg(theme::NEEDS_YOU),
+                        ));
+                    }
+                }
+                for l in wrap_hard(help, room, "") {
+                    v.push(Line::styled(
+                        format!("{}{l}", " ".repeat(2 + LABEL)),
+                        theme::faint(),
+                    ));
+                }
+            }
+            _ => row(
+                v,
+                if at { "> " } else { "  " },
+                label,
+                &r.shown(i),
+                if at { theme::bright() } else { theme::text() },
+            ),
+        }
+    }
+    row(v, "  ", "used by", &r.used_by(), theme::faint());
+    row(v, "  ", "saved in", &b.config_path, theme::faint());
+    v.push(Line::raw(""));
+    faint_wrapped(v, contexts_box::APPLIES_NOW, w);
+    faint_wrapped(v, contexts_box::APPLIES_KEEP, w);
 }
 
 /// The toolchains box: a row per catalog entry, the images, then what the keys do (or what
@@ -1372,48 +1435,103 @@ mod tests {
         }));
     }
 
-    #[test]
-    fn the_contexts_view_shows_the_settings_the_users_and_what_a_change_means() {
-        let mut b = ContextsBox::from_value(&serde_json::json!({
+    fn contexts_sample() -> ContextsBox {
+        ContextsBox::from_value(&serde_json::json!({
             "contexts": ["personal", "work"], "available": [], "config_path": "/h/config.toml",
-            "default_template": "u", "applies": "A change applies from the next run that starts.",
+            "default_template": "u", "applies": "x",
             "details": [
                 {"name": "personal", "repo_url_template": "https://github.com/me/{project}.git",
                  "image": "claude-code:latest", "providers": ["claude-code"], "toolchains": ["go"],
                  "stage_max_secs": 900, "projects": ["app", "lib"]},
                 {"name": "work", "repo_url_template": "git@x:o/{project}.git", "image": "i",
-                 "providers": [], "toolchains": [], "stage_max_secs": null, "projects": []},
+                 "providers": ["claude-code"], "toolchains": [], "stage_max_secs": null,
+                 "projects": []},
             ],
         }))
-        .unwrap();
-        let s = screen(&Overlay::Contexts(b.clone()), 70, 30);
+        .unwrap()
+    }
+
+    #[test]
+    fn the_contexts_list_has_a_row_per_context_and_no_settings() {
+        let b = contexts_sample();
+        let s = screen(&Overlay::Contexts(b), 70, 30);
         for want in [
-            "> personal",
-            "image: claude-code:latest",
-            "toolchains: go",
-            "stage limit: 900 s",
-            "used by: app, lib",
-            "work",
-            "config: /h/config.toml",
-            "A change applies from the next run that starts.",
-            "e edit",
+            "shared settings for a group of projects",
+            "> personal used by: 2 projects",
+            "work no project",
+            "j/k move",
+            "enter opens",
+            "e edit as text",
         ] {
             assert!(s.contains(want), "{want}\n{s}");
         }
-        // only the selected one shows its settings
-        assert!(!s.contains("git@x:o"), "{s}");
-        b.cursor = 1;
+        assert!(
+            !s.contains("claude-code:latest") && !s.contains("x remove"),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn the_contexts_details_show_plain_labels_and_what_a_change_means() {
+        let mut b = contexts_sample();
+        b.details = true;
         let s = screen(&Overlay::Contexts(b.clone()), 70, 30);
-        assert!(
-            s.contains("used by: no project") && s.contains("git@x:o"),
-            "{s}"
-        );
-        b.phase = ContextsPhase::ConfirmRemove("work".into());
+        for want in [
+            "name",
+            "> code from",
+            "https://github.com/me/{project}.git",
+            "agent runs in",
+            "claude-code:latest",
+            "agent login",
+            "languages",
+            "go",
+            "time limit",
+            "900 s per step",
+            "used by",
+            "app, lib",
+            "saved in",
+            "/h/config.toml",
+            "Changes apply to work that starts after you save.",
+            "Projects that already have a sandbox keep their old one.",
+            "enter edits",
+            "esc back",
+        ] {
+            assert!(s.contains(want), "{want}\n{s}");
+        }
+        assert!(!s.contains("x remove"), "{s}");
+        // typing in place, with the server's reason under the field
+        b.phase = ContextsPhase::Editing {
+            input: "https://nope".into(),
+            error: Some("repo_url_template needs {project}".into()),
+        };
         let s = screen(&Overlay::Contexts(b), 70, 30);
-        assert!(
-            s.contains("remove [contexts.work] from config.toml? y/n"),
-            "{s}"
-        );
+        assert!(s.contains("https://nope"), "{s}");
+        assert!(s.contains("repo_url_template needs {project}"), "{s}");
+        assert!(s.contains("enter saves"), "{s}");
+    }
+
+    #[test]
+    fn the_contexts_view_loses_no_text_at_60_and_80_columns() {
+        let mut b = contexts_sample();
+        b.rows[0].repo_url_template =
+            "https://git.example.com/some/very/long/group/path/{project}.git".into();
+        b.config_path = "/Users/someone/.config/millhouse/with/a/long/path/config.toml".into();
+        b.details = true;
+        for w in [60, 80] {
+            let s = screen(&Overlay::Contexts(b.clone()), w, 40);
+            let flat: String = s
+                .chars()
+                .filter(|c| !c.is_whitespace() && !"|│┃".contains(*c))
+                .collect();
+            for want in [
+                "{project}.git",
+                "some/very/long/group/path",
+                "with/a/long/path/config.toml",
+                "Projectsthatalreadyhaveasandboxkeeptheiroldone.",
+            ] {
+                assert!(flat.contains(want), "{w}: {want}\n{s}");
+            }
+        }
     }
 
     #[test]

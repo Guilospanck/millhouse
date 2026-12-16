@@ -567,6 +567,80 @@ pub fn edit_context(
     Ok(new)
 }
 
+/// The context-table keys a field edit may set.
+pub const CONTEXT_FIELDS: [&str; 5] = [
+    "repo_url_template",
+    "image",
+    "providers",
+    "toolchains",
+    "stage_max_secs",
+];
+
+/// `text` (one `[contexts.<name>]` table) with `key` set to `value`, or removed when `value`
+/// is `None`. Only the key's own lines change: every other line and comment stays. A key the
+/// table lacks is added at its end.
+pub fn set_table_key(text: &str, key: &str, value: Option<&toml::Value>) -> Result<String, String> {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let at = lines.iter().skip(1).position(|l| {
+        l.trim_start()
+            .strip_prefix(key)
+            .is_some_and(|r| r.trim_start().starts_with('='))
+    });
+    let new_line = value.map(|v| format!("{key} = {v}\n"));
+    let mut out = String::new();
+    match at.map(|i| i + 1) {
+        Some(s) => {
+            // a value may run over several lines (an array): take lines until they read
+            let mut e = s + 1;
+            while e < lines.len() && toml::from_str::<toml::Table>(&lines[s..e].concat()).is_err() {
+                e += 1;
+            }
+            if toml::from_str::<toml::Table>(&lines[s..e].concat()).is_err() {
+                return Err(format!(
+                    "{key} is written in a way that cannot be edited here: edit the table as text"
+                ));
+            }
+            out.push_str(&lines[..s].concat());
+            if let Some(l) = &new_line {
+                out.push_str(l);
+            }
+            out.push_str(&lines[e..].concat());
+        }
+        None => {
+            out.push_str(text.trim_end());
+            out.push('\n');
+            if let Some(l) = &new_line {
+                out.push_str(l);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Sets one field of `[contexts.<name>]` in `<home>/config.toml` (`None` removes it): the
+/// table's text with that one key changed goes through [`edit_context`], so the checks, the
+/// one-table write and the read-back are the same.
+pub fn edit_context_field(
+    home: &Path,
+    name: &str,
+    field: &str,
+    value: Option<&toml::Value>,
+) -> Result<ContextConfig, ContextEditError> {
+    if !CONTEXT_FIELDS.contains(&field) {
+        return Err(ContextEditError::Invalid(format!(
+            "{field:?} is not a context setting"
+        )));
+    }
+    let (text, editable) = context_text(home, name)?;
+    if !editable {
+        return Err(ContextEditError::Invalid(format!(
+            "[contexts.{name}] is not written as its own table in config.toml: edit it there by hand"
+        )));
+    }
+    let new = set_table_key(&text, field, value).map_err(ContextEditError::Invalid)?;
+    edit_context(home, name, &new)
+}
+
 /// Removes `[contexts.<name>]` from `<home>/config.toml` (the rest of the file stays). The
 /// last context stays: a file with no contexts brings `personal` back.
 pub fn remove_context_table(home: &Path, name: &str) -> Result<(), ContextEditError> {
@@ -1266,6 +1340,75 @@ mod tests {
             context_text(d.path(), "nope"),
             Err(ContextEditError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn edit_context_field_changes_one_key_and_keeps_the_rest() {
+        let d = edit_home(EDIT_CFG);
+        let v = |s: &str| toml::Value::String(s.into());
+        // an existing key between a comment and the next key
+        edit_context_field(d.path(), "work", "image", Some(&v("my:img"))).unwrap();
+        let text = std::fs::read_to_string(d.path().join("config.toml")).unwrap();
+        assert!(
+            text.contains(
+                "# keep me
+image = \"my:img\"\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("# mine\n") || text.contains("  # mine"),
+            "{text}"
+        );
+        assert!(text.ends_with("\n[osh]\n# osh note\n"), "{text}");
+        // a missing key is added at the table's end; a list is written inline
+        let list = toml::Value::Array(vec![v("go"), v("rust")]);
+        let c = edit_context_field(d.path(), "work", "toolchains", Some(&list)).unwrap();
+        assert_eq!(c.toolchains, ["go", "rust"]);
+        let c = edit_context_field(
+            d.path(),
+            "work",
+            "stage_max_secs",
+            Some(&toml::Value::Integer(90)),
+        )
+        .unwrap();
+        assert_eq!(c.stage_max_secs, Some(90));
+        // none removes the key
+        let c = edit_context_field(d.path(), "work", "stage_max_secs", None).unwrap();
+        assert_eq!(c.stage_max_secs, None);
+        assert!(
+            !std::fs::read_to_string(d.path().join("config.toml"))
+                .unwrap()
+                .contains("stage_max_secs")
+        );
+        // refused values and fields write nothing
+        let before = std::fs::read_to_string(d.path().join("config.toml")).unwrap();
+        for (f, val) in [
+            ("repo_url_template", Some(v("nope"))),
+            ("providers", Some(toml::Value::Array(vec![]))),
+            ("stage_max_secs", Some(toml::Value::Integer(0))),
+            ("name", Some(v("x"))),
+        ] {
+            assert!(
+                edit_context_field(d.path(), "work", f, val.as_ref()).is_err(),
+                "{f}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("config.toml")).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn set_table_key_takes_a_multi_line_value_whole() {
+        let t = "[contexts.work]\nrepo_url_template = \"u/{project}\"\nproviders = [\n  \"a\",\n  \"b\",\n]\nimage = \"i\"\n";
+        let out =
+            set_table_key(t, "providers", Some(&toml::Value::Array(vec!["c".into()]))).unwrap();
+        assert_eq!(
+            out,
+            "[contexts.work]\nrepo_url_template = \"u/{project}\"\nproviders = [\"c\"]\nimage = \"i\"\n"
+        );
     }
 
     #[test]

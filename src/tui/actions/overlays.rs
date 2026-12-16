@@ -107,6 +107,11 @@ impl<A: ApiLike> Actor<A> {
                     b.phase = ContextsPhase::Waiting("adding…".into());
                     ui.overlay = Some(Overlay::Contexts(b));
                 }
+                ContextsOut::SaveField { name, field, value } => {
+                    let field = field.to_string();
+                    ask(app, ui, Call::SaveContextField { name, field, value });
+                    ui.overlay = Some(Overlay::Contexts(b));
+                }
                 ContextsOut::Remove(name) => {
                     ask(app, ui, Call::RemoveContext { name });
                     b.phase = ContextsPhase::Waiting("removing…".into());
