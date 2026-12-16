@@ -75,7 +75,7 @@
       class="fld"
       bind:value={field}
     />
-    <button type="button" class="btn go" disabled={busy} onclick={save}>save</button>
+    <button type="button" class="btn go" disabled={busy || tokenToSend(field) === null} title={tokenToSend(field) === null ? 'paste the token first' : undefined} onclick={save}>save</button>
   </div>
   {#if result}<p role={failed ? 'alert' : 'status'} class:err={failed}>{result}</p>{/if}
 </section>

@@ -107,6 +107,16 @@ impl TokenBox {
         })
     }
 
+    /// The key line: `enter stores` and `backspace clears` show once a token is pasted.
+    pub fn hint(&self) -> String {
+        let mut h = String::from("o opens the page · paste only (typing is off)");
+        if !self.field.is_empty() {
+            h.push_str(" · backspace clears · enter stores");
+        }
+        h.push_str(" · esc cancels");
+        h
+    }
+
     pub fn title(&self) -> String {
         format!("GitHub token for {}", self.owner_repo)
     }
@@ -174,5 +184,14 @@ mod tests {
             "github_token": {"link": "l", "days_left": 18}}),
         );
         assert!(TokenBox::for_project(&a, "p").is_none());
+    }
+
+    #[test]
+    fn enter_stores_is_hinted_only_once_a_token_is_pasted() {
+        let a = app_with(gh(serde_json::json!({"link": "l", "days_left": 18})));
+        let mut b = TokenBox::for_project(&a, "p").unwrap();
+        assert!(!b.hint().contains("enter stores"), "{}", b.hint());
+        b.field.paste("ghp_abc");
+        assert!(b.hint().contains("enter stores"), "{}", b.hint());
     }
 }

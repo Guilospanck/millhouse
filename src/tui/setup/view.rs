@@ -971,10 +971,12 @@ fn token_field(g: &Guided, w: usize, out: &mut Vec<Line<'static>>) {
             sp(g.token.dots(DOTS), bright()),
             sp("▏", bright()),
         ]));
-        out.push(ind(vec![sp(
-            "paste only (typing is off) · backspace clears · enter stores · esc back",
-            faint(),
-        )]));
+        let keys = if g.token.is_empty() {
+            "paste only (typing is off) · esc back"
+        } else {
+            "paste only (typing is off) · backspace clears · enter stores · esc back"
+        };
+        out.push(ind(vec![sp(keys, faint())]));
     } else {
         let mut keys = keyed("y", "run claude setup-token");
         keys.push(Span::raw("   "));

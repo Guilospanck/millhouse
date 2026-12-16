@@ -681,7 +681,11 @@ impl Guided {
             return (left, vec![("ctrl-]", "leave the pane")]);
         }
         let keys = if self.token_focus {
-            vec![("enter", "store"), ("backspace", "clear"), ("esc", "back")]
+            if self.token.is_empty() {
+                vec![("esc", "back")]
+            } else {
+                vec![("enter", "store"), ("backspace", "clear"), ("esc", "back")]
+            }
         } else {
             match self.shown {
                 Row::Welcome => vec![

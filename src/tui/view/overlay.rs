@@ -461,7 +461,7 @@ fn token_lines(b: &TokenBox, w: usize) -> Vec<Line<'static>> {
             }
         }
     }
-    v.push(keys_line("o opens the page · paste only (typing is off) · backspace clears · enter stores · esc cancels"));
+    v.push(keys_line(&b.hint()));
     v
 }
 

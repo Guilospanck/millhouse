@@ -507,3 +507,21 @@ fn an_older_server_and_another_program_on_the_port_are_said_with_their_keys() {
     find(&b, "port 7878 is held by nginx (pid 900), not by millhouse");
     find(&b, "then r check again");
 }
+
+#[test]
+fn the_token_hint_offers_enter_only_once_a_token_is_pasted() {
+    let mut g = guided(&first(4));
+    g.views.insert(
+        StepId::ClaudeAgents,
+        StepView::NeedsYou(NeedsYou::ClaudeToken),
+    );
+    g.token_focus = true;
+    let all = |b: &Buffer| (0..b.area.height).map(|y| row(b, y)).collect::<String>();
+    let (b, _) = render(&g, 120, 34);
+    assert!(!all(&b).contains("enter stores"));
+    assert!(!g.hint().1.iter().any(|(k, _)| *k == "enter"));
+    g.token.paste("sk-ant-oat01-abc");
+    let (b, _) = render(&g, 120, 34);
+    assert!(all(&b).contains("enter stores"));
+    assert!(g.hint().1.iter().any(|(k, _)| *k == "enter"));
+}
