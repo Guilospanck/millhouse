@@ -76,7 +76,12 @@ export interface JumpCtx {
   /** The computers of the list (this Mac first) and the one shown (null: this Mac). */
   computers?: string[]
   computer?: string | null
+  /** The board's computer is off: what acts on its board only says so, so it is not listed. */
+  off?: boolean
 }
+
+/** The commands that stay while the board is off (the terminal app's `acts_on_board` is false for them). */
+const WORKS_OFF: ReadonlySet<JumpAct> = new Set(['NextNeedsYou', 'Keys', 'Hide', 'Show', 'Zoom', 'Unzoom', 'LayoutReset', 'AddComputer'])
 
 export interface JumpCommand {
   section: Section
@@ -147,7 +152,7 @@ export function commands(ctx: JumpCtx): JumpCommand[] {
   add({ kind: 'millhouse' }, 'keys', 'Keys')
   add({ kind: 'millhouse' }, 'claude token', 'ClaudeToken')
   add({ kind: 'millhouse' }, 'add computer', 'AddComputer')
-  return v
+  return ctx.off ? v.filter((c) => WORKS_OFF.has(c.act)) : v
 }
 
 export type JumpItem =

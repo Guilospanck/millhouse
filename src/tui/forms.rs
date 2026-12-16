@@ -937,6 +937,16 @@ pub fn commands(app: &App, layout: &Layout) -> Vec<(Section, String, JumpCmd)> {
         "add computer".into(),
         JumpAct::AddComputer,
     );
+    // While the board's computer is off, what acts on its board only says so (so it is not
+    // listed) and its server can be started; while it is on, `start server` has nothing to do.
+    if app.off_text().is_some() {
+        v.retain(|(_, _, c)| match c {
+            JumpCmd::Act(a) => !super::actions::acts_on_board(&a.action()),
+            _ => true,
+        });
+    } else {
+        v.retain(|(_, _, c)| *c != JumpCmd::StartServer);
+    }
     v
 }
 

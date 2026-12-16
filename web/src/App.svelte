@@ -1559,7 +1559,7 @@
 
 {#if overlay?.kind === 'jump'}
   <JumpBox
-    ctx={{ tickets: okTickets, projects, project: projectFilter, keyed, agentSel, runner, view: narrow ? undefined : { visible: PARTS.filter((p) => visible(eff, p)), zoom, changed: !isDefault(layout) }, computers: computers.map((c) => c.name), computer: remote ? shown : null }}
+    ctx={{ tickets: okTickets, projects, project: projectFilter, keyed, agentSel, runner, view: narrow ? undefined : { visible: PARTS.filter((p) => visible(eff, p)), zoom, changed: !isDefault(layout) }, computers: computers.map((c) => c.name), computer: remote ? shown : null, off: offText !== null }}
     onrun={runJump}
     onclose={() => (overlay = null)}
   />

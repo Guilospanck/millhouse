@@ -301,7 +301,6 @@ fn jump_lists_what_the_keys_do_only_when_it_can_act() {
         "new project",
         "search",
         "keys",
-        "start server",
         "mcp",
     ] {
         assert!(n.iter().any(|x| x == w), "{w} missing in {n:?}");
@@ -493,7 +492,7 @@ fn section_name_matches() {
     assert!(r.iter().all(|(s, _, _)| *s == Section::View));
     assert!(r.iter().any(|(_, _, n)| n == "hide board"));
     j.query = "millhouse".into();
-    assert!(j.results(&a).iter().any(|(_, _, n)| n == "start server"));
+    assert!(j.results(&a).iter().any(|(_, _, n)| n == "keys"));
 }
 
 #[test]
@@ -540,12 +539,41 @@ fn sel_clamps_when_query_shrinks() {
     for c in "zzz".chars() {
         j.key(k(c), &a);
     }
-    j.query = "start server".into();
+    j.query = "keys".into();
     j.sel = 40;
     assert_eq!(
         j.key(code(KeyCode::Enter), &a),
-        JumpOut::Run(JumpItem::Command(JumpCmd::StartServer))
+        JumpOut::Run(JumpItem::Command(JumpCmd::Act(JumpAct::Keys)))
     );
+}
+
+#[test]
+fn start_server_and_the_board_commands_depend_on_the_board_being_off() {
+    use crate::computers::overview::{LinkState, Summary};
+    let names = |a: &App| -> Vec<String> {
+        commands(a, &Layout::default())
+            .into_iter()
+            .map(|(_, n, _)| n)
+            .collect()
+    };
+    let mut a = working_app();
+    let on = names(&a);
+    assert!(!on.contains(&"start server".to_string()), "{on:?}");
+    assert!(on.contains(&"new ticket".to_string()), "{on:?}");
+    a.computer = "mini".into();
+    a.off = true;
+    a.overview = vec![Summary {
+        state: LinkState::Off,
+        ..Summary::idle("mini")
+    }];
+    let off = names(&a);
+    assert!(off.contains(&"start server".to_string()), "{off:?}");
+    for gone in ["new ticket", "new project", "search", "claude token"] {
+        assert!(!off.contains(&gone.to_string()), "{gone}: {off:?}");
+    }
+    for kept in ["keys", "add computer", "mcp"] {
+        assert!(off.contains(&kept.to_string()), "{kept}: {off:?}");
+    }
 }
 
 #[test]

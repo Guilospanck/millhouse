@@ -22,6 +22,16 @@ const ctx = (o: Partial<JumpCtx> = {}): JumpCtx => ({
 })
 const names = (c: JumpCtx) => commands(c).map((x) => x.name)
 
+describe('commands while the board is off', () => {
+  it('lists only what does not act on the board', () => {
+    const names = (off: boolean) => commands(ctx({ off })).map((c) => c.name)
+    expect(names(false)).toContain('new ticket')
+    const off = names(true)
+    for (const gone of ['new ticket', 'new project', 'search', 'claude token']) expect(off).not.toContain(gone)
+    for (const kept of ['keys', 'add computer']) expect(off).toContain(kept)
+  })
+})
+
 describe('commands', () => {
   it('commands for a backlog ticket with a project filter', () => {
     const t = tk('p/T-0001', 'backlog')
