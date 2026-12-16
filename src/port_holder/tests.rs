@@ -220,6 +220,50 @@ fn a_server_that_will_not_die_is_an_error_after_the_wait() {
 }
 
 #[test]
+fn a_pid_lookup_that_misses_once_is_tried_again() {
+    // `lsof` or `ps` can miss its time limit on a busy machine: the next look finds it
+    struct Slow(Fake, Mutex<u32>);
+    impl PortOps for Slow {
+        fn free(&self, p: u16) -> bool {
+            self.0.free(p)
+        }
+        fn answers_as_millhouse(&self, p: u16) -> bool {
+            self.0.answers_as_millhouse(p)
+        }
+        fn lock_pid(&self) -> Option<u32> {
+            None
+        }
+        fn listener(&self, p: u16) -> Option<Listener> {
+            let mut n = self.1.lock().unwrap();
+            *n += 1;
+            (*n > 2).then(|| self.0.listener(p)).flatten()
+        }
+        fn command_of(&self, p: u32) -> Option<String> {
+            self.0.command_of(p)
+        }
+        fn signal(&self, pid: u32, kill: bool) {
+            self.0.signal(pid, kill)
+        }
+        fn alive(&self, p: u32) -> bool {
+            self.0.alive(p)
+        }
+    }
+    let mut f = millhouse_holder();
+    f.dies_on_term = true;
+    let s = Slow(f, Mutex::new(0));
+    let said = stop_old(
+        &s,
+        7878,
+        Duration::ZERO,
+        Duration::from_secs(5),
+        Duration::ZERO,
+    )
+    .unwrap();
+    assert_eq!(said, "stopped the older millhouse server (pid 4242)");
+    assert_eq!(*s.0.signals.lock().unwrap(), [(4242, false)]);
+}
+
+#[test]
 fn another_program_is_never_signalled() {
     let f = Fake {
         listener: listener(900, "nginx"),
@@ -304,13 +348,17 @@ fn a_failed_start_is_explained_only_when_the_address_was_taken() {
 
 #[test]
 fn the_real_lookup_sees_a_bound_port_as_held_and_a_closed_one_as_free() {
-    let l = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let port = l.local_addr().unwrap().port();
     let d = tempfile::tempdir().unwrap();
     let ports = RealPorts::new(d.path());
-    assert!(!ports.free(port));
-    drop(l);
-    assert!(ports.free(port));
+    // a test running beside this one can bind the port the moment it is closed: a few tries
+    let freed = (0..5).any(|_| {
+        let l = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = l.local_addr().unwrap().port();
+        assert!(!ports.free(port));
+        drop(l);
+        ports.free(port)
+    });
+    assert!(freed);
 }
 
 /// A one-answer HTTP server on a free port: reads the request, writes `reply`.

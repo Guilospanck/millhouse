@@ -600,11 +600,16 @@ fn port_in_use_by_another_program_reports_the_log_reason() {
     let reason = v["reason"].as_str().unwrap();
     assert!(!reason.is_empty());
     let log = std::fs::read_to_string(r.home.path().join("serve.log")).unwrap();
-    // the log's last line, then who holds the port
-    let last = log.lines().rev().find(|l| !l.trim().is_empty()).unwrap();
+    // the log's fatal line (not a background `usage:` warning written after it), then who
+    // holds the port
+    let fatal = log
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty() && !l.starts_with("usage: "))
+        .unwrap();
     assert!(
-        reason.starts_with(last),
-        "{reason} does not start with {last}"
+        reason.starts_with(fatal),
+        "{reason} does not start with {fatal}"
     );
     assert!(reason.contains("not by millhouse"), "{reason}");
     assert!(!reason.contains(SERVE_TOKEN));

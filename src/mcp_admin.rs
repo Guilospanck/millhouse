@@ -497,6 +497,19 @@ fn log_since(path: &Path, start_len: usize) -> String {
     String::from_utf8_lossy(&bytes[start_len.min(bytes.len())..]).into_owned()
 }
 
+/// Why a server that exited did so: its last log line, skipping the warnings its
+/// background tasks write (a `usage:` reader that cannot run `claude` may write after the
+/// fatal error).
+fn exit_reason(log: &str) -> String {
+    const BACKGROUND: [&str; 3] = ["usage: ", "warning: ", "millhouse: runner: "];
+    let lines = || log.lines().rev().filter(|l| !l.trim().is_empty());
+    lines()
+        .find(|l| !BACKGROUND.iter().any(|p| l.starts_with(p)))
+        .or_else(|| lines().next())
+        .unwrap_or("the server exited without a message")
+        .to_string()
+}
+
 /// Try the `<home>/detach.lock` (0600) without waiting; `None` when another holds it.
 fn lock_detach(home: &Path) -> io::Result<Option<std::fs::File>> {
     use std::os::fd::AsRawFd;
@@ -620,12 +633,7 @@ pub fn detach(home: &Path, tickets_dir: Option<&Path>, wait: Duration) -> io::Re
             if text.contains("already serving") {
                 return Ok(Detached::AlreadyRunning { port });
             }
-            let last = text
-                .lines()
-                .rev()
-                .find(|l| !l.trim().is_empty())
-                .unwrap_or("the server exited without a message")
-                .to_string();
+            let last = exit_reason(&text);
             // A taken port is said with who holds it (never changes anything).
             let ports = crate::port_holder::RealPorts::new(home);
             return Ok(Detached::Failed(crate::port_holder::explain_failure(
@@ -658,6 +666,22 @@ pub fn detach(home: &Path, tickets_dir: Option<&Path>, wait: Duration) -> io::Re
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_exit_reason_skips_background_warnings_written_after_the_fatal_error() {
+        let log = "millhouse: Address already in use (os error 48)\n\
+                   usage: cannot run claude: No such file or directory (os error 2)\n\n";
+        assert_eq!(
+            super::exit_reason(log),
+            "millhouse: Address already in use (os error 48)"
+        );
+        // only warnings: the last one is still said
+        assert_eq!(super::exit_reason("usage: x\nwarning: y\n"), "warning: y");
+        assert_eq!(
+            super::exit_reason(""),
+            "the server exited without a message"
+        );
+    }
+
     #[test]
     fn the_saved_path_is_the_path_entry_not_the_versioned_file() {
         // Homebrew's layout: bin/millhouse -> ../Cellar/millhouse/0.1.0/bin/millhouse.

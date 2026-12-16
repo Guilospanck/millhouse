@@ -124,7 +124,16 @@ pub fn stop_old(
     wait: Duration,
     poll: Duration,
 ) -> Result<String, String> {
-    let pid = match inspect(ops, port) {
+    // `lsof`/`ps` can miss their time limit on a busy machine: look up to 3 times for the pid
+    let mut held = inspect(ops, port);
+    for _ in 0..2 {
+        if held != (Held::Millhouse { pid: None }) {
+            break;
+        }
+        std::thread::sleep(poll);
+        held = inspect(ops, port);
+    }
+    let pid = match held {
         Held::Free => return Ok("the port is free".into()),
         Held::Millhouse { pid: Some(pid) } => pid,
         Held::Millhouse { pid: None } => {
