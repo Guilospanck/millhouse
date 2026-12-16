@@ -3,7 +3,8 @@
   const PRIORITIES = ['urgent', 'high', 'normal', 'low'] as const
   import { untrack } from 'svelte'
   import Live from './Live.svelte'
-  import { oneLine } from './rich'
+  import { cleanLines } from './rich'
+  import Rich from './Rich.svelte'
   import Ask from './Ask.svelte'
   import Plan from './Plan.svelte'
   import Pane from './Pane.svelte'
@@ -549,7 +550,7 @@
         <li title={`${fullAt(h.at)} ${h.actor}: ${h.text}`}>
           <span class="f">{hhmm(h.at) ?? ''}</span>
           <span class="bright">{h.actor}</span>
-          <span class="f text">{oneLine(h.text)}</span>
+          <span class="f text"><Rich text={cleanLines(h.text)} /></span>
         </li>
       {/each}
     </ol>
@@ -748,17 +749,21 @@
     align-items: center;
     gap: 8px;
   }
+  /* every line of an entry shows, wrapped, as in the terminal app (a runtime hint is several lines) */
   .history li {
     display: flex;
     gap: 10px;
+  }
+  .history li > .f:first-child,
+  .history .bright {
+    flex: none;
     white-space: nowrap;
-    overflow: hidden;
   }
   .history .bright {
     color: var(--bright);
   }
   .history .text {
-    overflow: hidden;
-    text-overflow: ellipsis;
+    flex: 1;
+    min-width: 0;
   }
 </style>
