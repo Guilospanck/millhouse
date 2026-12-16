@@ -567,3 +567,19 @@ fn the_which_line_continuation_wraps_at_60_columns() {
     let t: String = (0..24).map(|y| row(&b, y)).collect::<Vec<_>>().join("\n");
     assert!(t.contains("never the token itself."), "{t}");
 }
+
+#[test]
+fn welcome_and_done_keep_their_last_line_and_words_at_60_columns() {
+    let mut w = guided(&first(2));
+    w.shown = Row::Welcome;
+    let (b, _) = render(&w, 60, 24);
+    let t: String = (0..24).map(|y| row(&b, y)).collect::<Vec<_>>().join("\n");
+    assert!(t.contains("press enter to start"), "{t}");
+    let mut d = guided(&StepId::REQUIRED);
+    d.shown = Row::Done;
+    d.current = Row::Done;
+    let (b, _) = render(&d, 60, 24);
+    let t: String = (0..24).map(|y| row(&b, y)).collect::<Vec<_>>().join("\n");
+    assert!(t.contains("or one you have)"), "{t}");
+    assert!(t.contains("press enter to open the board"), "{t}");
+}

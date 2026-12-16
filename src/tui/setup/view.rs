@@ -361,10 +361,29 @@ fn para(s: &str, w: usize, out: &mut Vec<Line<'static>>) {
     }
 }
 
+/// Paragraphs broken by hand for a wide screen ("" is a blank line): a block of lines with
+/// one that does not fit flows as one paragraph instead.
 fn paras(ss: &[&str], w: usize, out: &mut Vec<Line<'static>>) {
+    let flush = |block: &mut Vec<&str>, out: &mut Vec<Line<'static>>| {
+        if block.iter().any(|l| l.chars().count() > w) {
+            para(&block.join(" "), w, out);
+        } else {
+            for l in block.iter() {
+                para(l, w, out);
+            }
+        }
+        block.clear();
+    };
+    let mut block: Vec<&str> = vec![];
     for s in ss {
-        para(s, w, out);
+        if s.is_empty() {
+            flush(&mut block, out);
+            out.push(blank());
+        } else {
+            block.push(s);
+        }
     }
+    flush(&mut block, out);
 }
 
 /// `label  text` with the text wrapped under itself.
@@ -511,19 +530,26 @@ fn welcome(g: &Guided, w: usize, out: &mut Vec<Line<'static>>) {
         StepId::MillhouseServer => format!("millhouse serve --detach (port {})", g.port),
         StepId::ConnectClaude => "optional: millhouse mcp add".into(),
     };
-    let table = |mark: String, s: StepId| {
+    // a description that does not fit in one line is left out (the step's own screen has it)
+    let lead = 1 + 2 + 22;
+    let fits = StepId::ALL
+        .iter()
+        .all(|s| desc(*s).chars().count() <= w.saturating_sub(lead));
+    let table = |mark: String, s: StepId, out: &mut Vec<Line<'static>>| {
         let mut spans = vec![
             sp(mark, faint()),
             sp(format!("  {:<22}", s.name()), bright()),
         ];
-        spans.extend(coded(&desc(s), text()));
-        ind(spans)
+        if fits {
+            spans.extend(coded(&desc(s), text()));
+        }
+        out.push(ind(spans));
     };
     for s in StepId::REQUIRED {
-        out.push(table(s.number().unwrap_or(0).to_string(), s));
+        table(s.number().unwrap_or(0).to_string(), s, out);
     }
     out.push(blank());
-    out.push(table("+".into(), StepId::ConnectClaude));
+    table("+".into(), StepId::ConnectClaude, out);
     out.push(blank());
     para(
         "No project is made here: you create one on the board when setup is done.",
@@ -545,18 +571,26 @@ fn done(g: &Guided, w: usize, out: &mut Vec<Line<'static>>) {
     );
     out.push(blank());
     para("Next, on the board:", w, out);
-    let next = |k: &str, what: &str| {
-        ind(vec![
-            sp(format!("  {k}"), bold(theme::BRIGHT)),
-            sp(format!("   {what}"), bright()),
-        ])
+    // `  K   what`, the text wrapped under itself
+    let next = |k: &str, what: &str, out: &mut Vec<Line<'static>>| {
+        for (i, l) in theme::wrap(what, w.saturating_sub(5).max(1)).iter().enumerate() {
+            out.push(ind(if i == 0 {
+                vec![
+                    sp(format!("  {k}"), bold(theme::BRIGHT)),
+                    sp(format!("   {l}"), bright()),
+                ]
+            } else {
+                vec![sp(format!("      {l}"), bright())]
+            }));
+        }
     };
-    out.push(next(
+    next(
         "N",
         "on the projects part: create a project (a new GitHub repo, or one you have)",
-    ));
-    out.push(next("N", "on the board: a ticket for that project"));
-    out.push(next("Q", "queue it: an agent picks it up"));
+        out,
+    );
+    next("N", "on the board: a ticket for that project", out);
+    next("Q", "queue it: an agent picks it up", out);
     let skipped = *g.view(StepId::ConnectClaude) == StepView::Skipped;
     let note = match g.view(StepId::ClaudeAgents) {
         StepView::Passed { note: Some(n) } => Some(n.clone()),
