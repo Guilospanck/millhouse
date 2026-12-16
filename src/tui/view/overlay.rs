@@ -8,7 +8,7 @@ use crate::tui::computer_box::{
 };
 use crate::tui::editor::{Editor, Mode};
 use crate::tui::forms::{
-    COMPUTER_NOTE, JumpBox, JumpItem, JumpRow, ProjectField, ProjectForm, SHOWN, TicketField,
+    COMPUTER_NOTE, JumpBox, JumpItem, JumpRow, ProjectField, ProjectForm, SHOWN, TicketField, template_help,
     TicketForm, context_name, priority_name,
 };
 use crate::tui::image_box::{ImageBox, Phase as ImagePhase};
@@ -780,6 +780,19 @@ fn project_lines(p: &ProjectForm) -> Vec<Line<'static>> {
             format!("< {} >", context_name(p.context)),
             at(ProjectField::Context),
         ),
+    ];
+    if let (true, Some(k)) = (p.needs_template(), &p.known) {
+        v.push(field(
+            "clone url",
+            p.template.clone(),
+            at(ProjectField::Template),
+        ));
+        v.push(Line::styled(
+            template_help(context_name(p.context), &k.config_path),
+            theme::faint(),
+        ));
+    }
+    v.extend([
         field(
             "description",
             p.description.clone(),
@@ -808,7 +821,7 @@ fn project_lines(p: &ProjectForm) -> Vec<Line<'static>> {
             "toolchains: go zig node python rust c; empty detects them for an existing repository",
             theme::faint(),
         ),
-    ];
+    ]);
     if let Some(e) = &p.error {
         v.push(Line::styled(e.clone(), theme::fg(theme::FAILED)));
     }

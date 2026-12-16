@@ -28,6 +28,30 @@ impl Gh {
         }
     }
 
+    /// The GitHub login `gh` is signed in as (`gh api user --jq .login`); `None` when `gh` is
+    /// missing, not signed in or too slow. Never an error: it only fills in a suggestion.
+    pub async fn login(&self) -> Option<String> {
+        let out = tokio::time::timeout(
+            self.view_limit,
+            tokio::process::Command::new(&self.program)
+                .args(["api", "user", "--jq", ".login"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let name = String::from_utf8(out.stdout).ok()?;
+        let name = name.trim();
+        let ok = out.status.success()
+            && !name.is_empty()
+            && name.len() <= 39
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+        ok.then(|| name.to_string())
+    }
+
     /// Runs `gh` with `args`; `Err` carries a one-line reason. The limit is on `gh`
     /// itself: once it exits, its stderr gets [`STDERR_GRACE`] more, so a process that
     /// inherited the pipe (a helper `gh` left running) cannot hold the answer.

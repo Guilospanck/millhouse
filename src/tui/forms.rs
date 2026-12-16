@@ -9,6 +9,13 @@ use crate::ticket::{Context, Priority, Status, Ticket};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use serde_json::{Value, json};
 
+/// The grey line under the clone URL of a context the config lacks (the web form says the same).
+pub fn template_help(context: &str, config_path: &str) -> String {
+    format!(
+        "{context} is not in this computer's config: saving adds [contexts.{context}] to {config_path}"
+    )
+}
+
 /// The grey, not-sent computer line of the new ticket form.
 pub const COMPUTER_NOTE: &str = "this computer / any free";
 
@@ -327,15 +334,18 @@ impl TicketForm {
 pub enum ProjectField {
     Name,
     Context,
+    /// The clone URL of a context this computer's config does not have yet.
+    Template,
     Description,
     RepoUrl,
     Visibility,
     Toolchains,
 }
 
-const PROJECT_FIELDS: [ProjectField; 6] = [
+const PROJECT_FIELDS: [ProjectField; 7] = [
     ProjectField::Name,
     ProjectField::Context,
+    ProjectField::Template,
     ProjectField::Description,
     ProjectField::RepoUrl,
     ProjectField::Visibility,
@@ -356,6 +366,30 @@ pub struct ProjectForm {
     /// repository) or leaves them out (a new, empty one).
     pub toolchains: String,
     pub focus: ProjectField,
+    /// What this computer's server said about contexts (`GET /api/contexts`); `None` until it
+    /// answers, and then nothing is asked beyond the form's own fields.
+    pub known: Option<ContextsKnown>,
+    /// The clone URL for a context the config lacks (prefilled from `known`).
+    pub template: String,
+}
+
+/// The server's answer to `GET /api/contexts`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextsKnown {
+    pub contexts: Vec<String>,
+    pub config_path: String,
+    pub default_template: String,
+}
+
+impl ContextsKnown {
+    pub fn from_value(v: &Value) -> Option<ContextsKnown> {
+        let names = v.get("contexts")?.as_array()?;
+        Some(ContextsKnown {
+            contexts: names.iter().filter_map(|n| n.as_str().map(str::to_string)).collect(),
+            config_path: v.get("config_path")?.as_str()?.to_string(),
+            default_template: v.get("default_template")?.as_str()?.to_string(),
+        })
+    }
 }
 
 impl Default for ProjectForm {
@@ -375,7 +409,48 @@ impl ProjectForm {
             public: false,
             toolchains: String::new(),
             focus: ProjectField::Name,
+            known: None,
+            template: String::new(),
         }
+    }
+
+    /// Takes the server's contexts; fills the clone URL when the picked context needs one.
+    pub fn set_known(&mut self, k: ContextsKnown) {
+        self.known = Some(k);
+        self.prefill_template();
+    }
+
+    /// Whether the picked context is one this computer's config does not have, so the form
+    /// asks for its clone URL and the server writes the table.
+    pub fn needs_template(&self) -> bool {
+        match (&self.known, self.context) {
+            (Some(k), Some(c)) => !k.contexts.iter().any(|n| n == context_name(Some(c))),
+            _ => false,
+        }
+    }
+
+    fn prefill_template(&mut self) {
+        if self.needs_template()
+            && self.template.is_empty()
+            && let Some(k) = &self.known
+        {
+            self.template = k.default_template.clone();
+        }
+    }
+
+    /// The fields Tab goes through: the clone URL only while it is asked for.
+    fn fields(&self) -> Vec<ProjectField> {
+        PROJECT_FIELDS
+            .iter()
+            .copied()
+            .filter(|f| *f != ProjectField::Template || self.needs_template())
+            .collect()
+    }
+
+    /// The context to add to the config and its clone URL, when the form asks for one.
+    pub fn new_context(&self) -> Option<(String, String)> {
+        self.needs_template()
+            .then(|| (context_name(self.context).to_string(), self.template.trim().to_string()))
     }
 
     pub fn adds_existing(&self) -> bool {
@@ -390,13 +465,16 @@ impl ProjectForm {
             return FormOut::Submit;
         }
         match k.code {
-            KeyCode::Tab => self.focus = cycle(&PROJECT_FIELDS, self.focus, true),
-            KeyCode::BackTab => self.focus = cycle(&PROJECT_FIELDS, self.focus, false),
+            KeyCode::Tab => self.focus = cycle(&self.fields(), self.focus, true),
+            KeyCode::BackTab => self.focus = cycle(&self.fields(), self.focus, false),
             KeyCode::Esc => return FormOut::Cancel,
             KeyCode::Enter => return FormOut::Submit,
             _ => match self.focus {
                 ProjectField::Name => {
                     type_text(&mut self.name, k);
+                }
+                ProjectField::Template => {
+                    type_text(&mut self.template, k);
                 }
                 ProjectField::Description => {
                     type_text(&mut self.description, k);
@@ -414,6 +492,7 @@ impl ProjectForm {
                             self.context,
                             fw,
                         );
+                        self.prefill_template();
                     }
                 }
                 ProjectField::Visibility => {
@@ -436,6 +515,9 @@ impl ProjectForm {
             .context
             .ok_or_else(|| "pick a context (left/right on the context line)".to_string())?;
         let context = context_name(Some(context));
+        if let Some((n, t)) = self.new_context() {
+            crate::config::check_new_context(&n, &t)?;
+        }
         let desc = self.description.trim();
         let ids: Vec<String> = self
             .toolchains

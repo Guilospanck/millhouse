@@ -551,6 +551,12 @@ pub fn router_with_remotes(
         .route("/projects", get(list_projects).post(create_project))
         .route("/projects/existing", post(add_project))
         .route(
+            "/contexts",
+            get(list_contexts)
+                .post(add_context)
+                .layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
             "/projects/{name}",
             delete(remove_project).layer(DefaultBodyLimit::max(4096)),
         )
@@ -797,6 +803,34 @@ async fn projects_json(s: &AppState) -> Result<serde_json::Value, ApiError> {
         Some(p) => serde_json::to_value(p.list().await).map_err(|_| ApiError::internal()),
         None => Ok(serde_json::json!([])),
     }
+}
+
+/// `GET /api/contexts`: the contexts this computer's config has and could have, its config
+/// file, and the clone URL to start a new context from.
+async fn list_contexts(State(s): State<AppState>) -> Result<Response, ApiError> {
+    let info = projects_of(&s)?.contexts_info().await;
+    Ok(Json(info).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewContextBody {
+    name: String,
+    repo_url_template: String,
+}
+
+/// `POST /api/contexts`: add `[contexts.<name>]` to this computer's config.toml; it is live
+/// at once (no restart).
+async fn add_context(
+    State(s): State<AppState>,
+    ApiJson(b): ApiJson<NewContextBody>,
+) -> Result<Response, ApiError> {
+    let c = projects_of(&s)?.add_context(&b.name, &b.repo_url_template)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({"name": b.name, "repo_url_template": c.repo_url_template})),
+    )
+        .into_response())
 }
 
 async fn create_project(

@@ -3004,6 +3004,43 @@ repo_url_template = "https://github.com/acme/{project}.git"
     }
 
     #[tokio::test]
+    async fn contexts_are_listed_and_added_without_a_restart() {
+        let a = app_with_projects("echo octo");
+        let home = a._dir.path().join("home");
+        std::fs::write(home.join("config.toml"), CFG).unwrap();
+        let (s, v) = send_json(&a.app, req("GET", "/api/contexts", Body::empty())).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["contexts"], serde_json::json!(["personal"]));
+        assert_eq!(v["available"], serde_json::json!(["work"]));
+        assert_eq!(
+            v["default_template"],
+            "https://github.com/octo/{project}.git"
+        );
+        assert_eq!(
+            v["config_path"],
+            home.join("config.toml").display().to_string()
+        );
+        let new = serde_json::json!({"name":"foo","context":"work"});
+        let (s, v) = send_json(&a.app, json_req("POST", "/api/projects/existing", new.clone())).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert!(
+            v["error"].as_str().unwrap().contains("no [contexts.work]; it needs repo_url_template"),
+            "{v}"
+        );
+        let bad = serde_json::json!({"name":"work","repo_url_template":"nope"});
+        let (s, _) = send_json(&a.app, json_req("POST", "/api/contexts", bad)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let ok = serde_json::json!({"name":"work","repo_url_template":"https://github.com/octo/{project}.git"});
+        let (s, v) = send_json(&a.app, json_req("POST", "/api/contexts", ok.clone())).await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+        let (s, _) = send_json(&a.app, json_req("POST", "/api/projects/existing", new)).await;
+        assert_eq!(s, StatusCode::CREATED);
+        let (s, _) = send_json(&a.app, json_req("POST", "/api/contexts", ok)).await;
+        assert_eq!(s, StatusCode::CONFLICT);
+        assert!(std::fs::read_to_string(home.join("config.toml")).unwrap().contains("[contexts.work]"));
+    }
+
+    #[tokio::test]
     async fn post_agent_setup_returns_rows() {
         let d = tempfile::tempdir().unwrap();
         let osh = d.path().join("osh");

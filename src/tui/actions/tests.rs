@@ -25,6 +25,8 @@ struct Fake {
     stored: RefCell<Value>,
     /// A queue that never answers.
     hang_queue: std::cell::Cell<bool>,
+    /// What `GET /api/contexts` answers (null: nothing known).
+    contexts: RefCell<Value>,
 }
 
 impl Fake {
@@ -90,6 +92,14 @@ impl ApiLike for &Fake {
     }
     async fn add_project(&self, p: &Value) -> Result<Value, ApiErr> {
         self.log(format!("add_project {p}"))?;
+        Ok(json!({}))
+    }
+    async fn contexts(&self) -> Result<Value, ApiErr> {
+        // a read: not logged, so the order of the calls a test counts stays
+        Ok(self.contexts.borrow().clone())
+    }
+    async fn add_context(&self, name: &str, template: &str) -> Result<Value, ApiErr> {
+        self.log(format!("add_context {name} {template}"))?;
         Ok(json!({}))
     }
     async fn refresh_agent_setup(&self, project: &str) -> Result<Vec<Value>, ApiErr> {
@@ -1821,9 +1831,93 @@ async fn project_form_submit_does_not_wait_for_the_server() {
     assert!(f.ui.overlay.is_none());
     assert_eq!(f.flash().as_deref(), Some("creating project..."));
     assert!(f.fake.calls().is_empty());
-    assert_eq!(f.ui.jobs.len(), 1);
+    // the contexts question of the form, and the project
+    assert_eq!(f.ui.jobs.len(), 2);
     f.run_jobs().await;
     assert_eq!(f.flash().as_deref(), Some("project app added"));
+}
+
+fn one_context_server(f: &Fix) {
+    *f.fake.contexts.borrow_mut() = json!({
+        "contexts": ["personal"], "available": ["work"],
+        "config_path": "/h/config.toml",
+        "default_template": "https://github.com/me/{project}.git",
+    });
+}
+
+#[tokio::test]
+async fn the_form_asks_for_a_url_when_the_context_is_not_in_the_config_and_adds_it() {
+    let mut f = fix();
+    one_context_server(&f);
+    f.layout.focus = Part::Left;
+    f.key(KeyCode::Char('N')).await;
+    f.run_jobs().await;
+    f.type_str("app").await;
+    f.key(KeyCode::Tab).await;
+    f.key(KeyCode::Right).await; // personal: configured, nothing more is asked
+    match &f.ui.overlay {
+        Some(Overlay::Project(p)) => assert!(!p.needs_template()),
+        _ => panic!("form"),
+    }
+    f.key(KeyCode::Right).await; // work: not configured
+    match &f.ui.overlay {
+        Some(Overlay::Project(p)) => {
+            assert!(p.needs_template());
+            assert_eq!(p.template, "https://github.com/me/{project}.git");
+        }
+        _ => panic!("form"),
+    }
+    f.key(KeyCode::Tab).await; // the clone url
+    f.key(KeyCode::Enter).await;
+    f.run_jobs().await;
+    let calls = f.fake.calls();
+    assert_eq!(calls[0], "add_context work https://github.com/me/{project}.git");
+    assert!(calls[1].starts_with("create_project "), "{calls:?}");
+}
+
+#[tokio::test]
+async fn a_failed_context_write_reopens_the_form_and_creates_nothing() {
+    let mut f = fix();
+    one_context_server(&f);
+    f.layout.focus = Part::Left;
+    f.key(KeyCode::Char('N')).await;
+    f.run_jobs().await;
+    f.type_str("app").await;
+    f.key(KeyCode::Tab).await;
+    f.key(KeyCode::Right).await;
+    f.key(KeyCode::Right).await;
+    f.fake.fail_with(Some(400), "repo_url_template is empty");
+    f.key(KeyCode::Enter).await;
+    f.run_jobs().await;
+    assert_eq!(f.fake.calls().len(), 1);
+    match &f.ui.overlay {
+        Some(Overlay::Project(p)) => {
+            assert_eq!(p.error.as_deref(), Some("repo_url_template is empty"))
+        }
+        _ => panic!("form reopened"),
+    }
+}
+
+#[tokio::test]
+async fn a_url_with_the_owner_placeholder_is_refused_before_anything_is_sent() {
+    let mut f = fix();
+    *f.fake.contexts.borrow_mut() = json!({
+        "contexts": ["personal"], "config_path": "/h/config.toml",
+        "default_template": "https://github.com/<owner>/{project}.git",
+    });
+    f.layout.focus = Part::Left;
+    f.key(KeyCode::Char('N')).await;
+    f.run_jobs().await;
+    f.type_str("app").await;
+    f.key(KeyCode::Tab).await;
+    f.key(KeyCode::Right).await;
+    f.key(KeyCode::Right).await;
+    f.key(KeyCode::Enter).await;
+    assert!(f.fake.calls().is_empty() && f.ui.jobs.is_empty());
+    match &f.ui.overlay {
+        Some(Overlay::Project(p)) => assert!(p.error.as_deref().unwrap().contains("<owner>")),
+        _ => panic!("form stays"),
+    }
 }
 
 #[tokio::test]

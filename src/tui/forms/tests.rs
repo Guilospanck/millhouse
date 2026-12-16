@@ -651,3 +651,60 @@ fn jump_offers_the_selected_projects_toolchains() {
     let n = names(&a, &Layout::default());
     assert!(n.iter().any(|x| x == "toolchains for proj"), "{n:?}");
 }
+
+fn known(have: &[&str]) -> ContextsKnown {
+    ContextsKnown {
+        contexts: have.iter().map(|s| s.to_string()).collect(),
+        config_path: "/h/config.toml".into(),
+        default_template: "https://github.com/me/{project}.git".into(),
+    }
+}
+
+#[test]
+fn project_form_asks_for_a_url_only_for_a_context_the_config_lacks() {
+    let mut f = ProjectForm::new();
+    f.set_known(known(&["personal"]));
+    f.focus = ProjectField::Context;
+    f.key(code(KeyCode::Right)); // personal
+    assert!(!f.needs_template() && f.new_context().is_none());
+    f.key(code(KeyCode::Right)); // work
+    assert!(f.needs_template());
+    assert_eq!(f.template, "https://github.com/me/{project}.git");
+    assert_eq!(
+        f.new_context(),
+        Some(("work".into(), "https://github.com/me/{project}.git".into()))
+    );
+    // Tab visits the clone url only now
+    f.key(code(KeyCode::Tab));
+    assert_eq!(f.focus, ProjectField::Template);
+    f.key(code(KeyCode::Right)); // left/right do nothing in a text field
+    f.key(code(KeyCode::Tab));
+    assert_eq!(f.focus, ProjectField::Description);
+    f.focus = ProjectField::Context;
+    f.key(code(KeyCode::Left)); // back to personal
+    f.key(code(KeyCode::Tab));
+    assert_eq!(f.focus, ProjectField::Description);
+    assert!(
+        template_help("work", "/h/config.toml")
+            .contains("work is not in this computer's config: saving adds [contexts.work] to /h/config.toml")
+    );
+}
+
+#[test]
+fn project_form_refuses_a_bad_url_for_a_new_context() {
+    let mut f = ProjectForm::new();
+    f.set_known(known(&["personal"]));
+    f.name = "app".into();
+    f.description = "d".into();
+    f.context = Some(Context::Work);
+    f.template = "https://github.com/me/repo.git".into();
+    assert!(f.payload().unwrap_err().contains("{project}"));
+    f.template = "https://github.com/me/{project}.git".into();
+    assert!(f.payload().is_ok());
+    // nothing known yet: the form asks nothing extra and the server decides
+    let mut g = ProjectForm::new();
+    g.name = "app".into();
+    g.description = "d".into();
+    g.context = Some(Context::Work);
+    assert!(g.new_context().is_none() && g.payload().is_ok());
+}

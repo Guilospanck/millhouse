@@ -509,10 +509,53 @@ async fn add_refuses_a_name_taken_in_any_case() {
 async fn unconfigured_context_is_refused() {
     let t = setup_with(PERSONAL_ONLY, record);
     let e = invalid(t.p.create(new("foo", Context::Work, "d"), "o").await);
-    assert!(e.contains("no [contexts.work] in config"), "{e}");
+    let home = t.h.path().join("config.toml");
+    let want = format!(
+        "this computer's config has no [contexts.work]; it needs repo_url_template (for example \"https://github.com/<owner>/{{project}}.git\"): add it with `millhouse context add work --repo-url-template <url>`, in the new project form, or in {} (see README \"Contexts\") or pick personal",
+        home.display()
+    );
+    assert_eq!(e, want);
     let e = invalid(t.p.add(existing("foo", Context::Work, None)).await);
-    assert!(e.contains("no [contexts.work] in config"), "{e}");
+    assert_eq!(e, want);
     assert!(!t.gh_called());
+}
+
+#[tokio::test]
+async fn an_added_context_is_used_at_once_and_written_to_the_config() {
+    let t = setup_with(PERSONAL_ONLY, record);
+    std::fs::write(
+        t.h.path().join("config.toml"),
+        format!("# mine{PERSONAL_ONLY}"),
+    )
+    .unwrap();
+    let info = t.p.contexts_info().await;
+    assert_eq!(info.contexts, ["personal"]);
+    assert_eq!(info.available, ["work"]);
+    assert!(info.default_template.starts_with("https://github.com/"));
+    assert!(info.config_path.ends_with("config.toml"));
+    invalid(t.p.add(existing("foo", Context::Work, None)).await);
+    t.p.add_context("work", "https://github.com/acme/{project}.git")
+        .unwrap();
+    let a = t.p.add(existing("foo", Context::Work, None)).await.unwrap();
+    assert_eq!(a.project.name, "foo");
+    let text = std::fs::read_to_string(t.h.path().join("config.toml")).unwrap();
+    assert!(text.starts_with("# mine\ntickets_dir"), "{text}");
+    assert!(text.contains("[contexts.work]"), "{text}");
+    let info = t.p.contexts_info().await;
+    assert_eq!(info.contexts, ["personal", "work"]);
+    assert!(info.available.is_empty());
+    // twice is refused and the file is not touched again
+    let before = text.clone();
+    assert!(matches!(
+        t.p.add_context("work", "https://github.com/acme/{project}.git"),
+        Err(millhouse::projects::ProjectError::Exists(_))
+    ));
+    assert_eq!(
+        std::fs::read_to_string(t.h.path().join("config.toml")).unwrap(),
+        before
+    );
+    // a bad value is refused and nothing is written
+    assert!(t.p.add_context("personal", "nope").is_err());
 }
 
 /// A fake `osh` that logs `start <sandbox>` / `end <sandbox>` around a pause and reports

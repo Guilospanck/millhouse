@@ -3,11 +3,11 @@
   import Pane from './Pane.svelte'
   import { untrack } from 'svelte'
   import { dialogFocus } from './dialog-focus'
-  import { addProject, createProject } from './api'
+  import { addContext, addProject, createProject, getContexts } from './api'
   import { confirmDiscard } from './board'
-  import { existingProjectBody, newProjectBody } from './projects'
+  import { existingProjectBody, needsTemplate, newProjectBody, templateError, templateHelp } from './projects'
   import { parseIds } from './toolchains'
-  import type { Context } from './types'
+  import type { Context, ContextsInfo } from './types'
 
   let {
     oncreated,
@@ -26,6 +26,17 @@
   let isPublic = $state(false)
   let repoUrl = $state('')
   let toolchains = $state('')
+  /** What this computer's server says about contexts; `null` until it answers (then nothing extra is asked). */
+  let info = $state<ContextsInfo | null>(null)
+  /** The clone URL of a context the config lacks. */
+  let template = $state('')
+  const asks = $derived(needsTemplate(info, context))
+  $effect(() => {
+    getContexts().then((i) => (info = i)).catch(() => {})
+  })
+  $effect(() => {
+    if (asks && template === '' && info) template = info.default_template
+  })
   let busy = $state(false)
   let error = $state<string | null>(null)
   let reply = $state<{ lines: string[]; ticketId: string | null } | null>(null)
@@ -47,9 +58,21 @@
       error = got.error
       return
     }
+    if (asks) {
+      const bad = templateError(template)
+      if (bad) {
+        error = bad
+        return
+      }
+    }
     busy = true
     error = null
     try {
+      // a context the config lacks is written first; the server uses it at once
+      if (asks) {
+        await addContext(context, template.trim())
+        if (info) info = { ...info, contexts: [...info.contexts, context] }
+      }
       if (!existing) {
         const r = await createProject(newProjectBody({ name, context, description, isPublic, toolchains: got.ids }))
         reply = {
@@ -86,6 +109,10 @@
       {:else}
         <label class="row"><span class="lab">name</span><input class="fld" bind:value={name} required /></label>
         <div class="row"><span class="lab">context</span><Cycle values={['personal', 'work']} value={context} label="Context" onchange={(v) => (context = v as Context)} /></div>
+        {#if asks && info}
+          <label class="row"><span class="lab">clone url</span><input class="fld" bind:value={template} aria-label="Clone URL of the new context" /></label>
+          <p class="faint">{templateHelp(context, info.config_path)}</p>
+        {/if}
         <label class="row"><span class="lab">description</span><input class="fld sans" bind:value={description} required={!existing} /></label>
         <label class="row"><span class="lab">repository</span><input class="fld" placeholder="an existing repository's URL, or empty" bind:value={repoUrl} /></label>
         <div class="row"><span class="lab">visibility</span><Cycle values={['private', 'public']} value={isPublic ? 'public' : 'private'} label="Visibility" onchange={(v) => (isPublic = v === 'public')} /></div>

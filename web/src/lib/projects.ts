@@ -1,4 +1,4 @@
-import type { Context, ExistingProject, NewProject, ProjectEntry, StatusCounts, TicketEntry } from './types'
+import type { Context, ContextsInfo, ExistingProject, NewProject, ProjectEntry, StatusCounts, TicketEntry } from './types'
 
 /** Entries of one project (exact name); with no name, all of them, broken ones included. */
 export function filterByProject(entries: TicketEntry[], name: string | null): TicketEntry[] {
@@ -65,4 +65,26 @@ export function projectMarks(c: StatusCounts): ProjectMark[] {
     { glyph: '✕', n: c.blocked, tone: 'fail' },
   ]
   return all.filter((m) => m.n > 0)
+}
+
+/** The grey line under the clone URL of a context the config lacks (as the terminal app's `template_help`). */
+export function templateHelp(context: string, configPath: string): string {
+  return `${context} is not in this computer's config: saving adds [contexts.${context}] to ${configPath}`
+}
+
+/** Whether the picked context is one this computer's config does not have, so the form asks for a clone URL. */
+export function needsTemplate(info: ContextsInfo | null, context: Context | ''): boolean {
+  return info !== null && context !== '' && !info.contexts.includes(context)
+}
+
+/** Why `t` cannot be a context's `repo_url_template` (the server's checks, as `check_new_context`); `null` when it can. */
+export function templateError(t: string): string | null {
+  const v = t.trim()
+  if (v === '') return 'repo_url_template is empty'
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f]/.test(v)) return 'repo_url_template has a control character'
+  if (v.includes('<owner>')) return 'repo_url_template still has <owner>: put the GitHub owner there'
+  if (v.split('{project}').length !== 2) return 'repo_url_template needs {project} once, where the project name goes'
+  if (!/^(https?:\/\/|ssh:\/\/|git@)/.test(v)) return 'repo_url_template is a clone URL: https://..., ssh://... or git@host:...'
+  return null
 }

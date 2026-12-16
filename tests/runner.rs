@@ -666,7 +666,10 @@ async fn missing_context_section_blocks() {
     script_run(&env.fake, done());
     run_once(&env).await;
     let r = blocked_reason(&ticket(&env, &id));
-    assert_eq!(r, "no [contexts.work] in config");
+    assert!(
+        r.starts_with("this computer's config has no [contexts.work]; it needs repo_url_template"),
+        "{r}"
+    );
     // Only the wake's reachability check; nothing about this ticket reached osh.
     let tools: Vec<String> = env.fake.calls().into_iter().map(|(t, _)| t).collect();
     assert_eq!(tools, ["sandbox_list"]);
@@ -2249,6 +2252,7 @@ mod start {
             changes,
             status.clone(),
             None,
+            millhouse::config::LiveContexts::new(cfg.contexts.clone()),
             tokio_util::sync::CancellationToken::new(),
         )
         .await
@@ -2283,6 +2287,7 @@ mod start {
             changes,
             RunnerStatus::default(),
             None,
+            millhouse::config::LiveContexts::new(cfg.contexts.clone()),
             tokio_util::sync::CancellationToken::new(),
         )
         .await
@@ -2322,6 +2327,7 @@ mod start {
             changes,
             status.clone(),
             None,
+            millhouse::config::LiveContexts::new(cfg.contexts.clone()),
             tokio_util::sync::CancellationToken::new(),
         )
         .await

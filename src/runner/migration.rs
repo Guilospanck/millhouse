@@ -1000,11 +1000,9 @@ impl<T: OshTransport> Runner<T> {
     /// from the new image. One that exists already (created by an earlier try) is kept.
     async fn move_create(&self, m: &mut MoveMarker) -> Result<(), String> {
         let ctx = self
-            .inner
-            .cfg
-            .context(m.context)
-            .ok_or_else(|| format!("no [contexts.{}] in config", super::context_name(m.context)))?
-            .clone();
+            .contexts()
+            .get(super::context_name(m.context))
+            .ok_or_else(|| self.missing_context(m.context))?;
         let (project, file) = self.project_file(&m.project)?;
         let repo_url = Self::repo_url(&ctx, &project, file.repo_url)?;
         let mut needs = self.sandbox_needs(&m.sandbox);

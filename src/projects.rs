@@ -737,7 +737,9 @@ struct Inner {
     github: Option<GithubTokens>,
     dir: PathBuf,
     store: Store,
-    contexts: BTreeMap<String, ContextConfig>,
+    contexts: crate::config::LiveContexts,
+    /// Held while a context is added to the config file.
+    config_lock: std::sync::Mutex<()>,
     gh: Gh,
     changes: broadcast::Sender<()>,
     /// Held from the name check to the last write of a create or add, so two requests
@@ -755,6 +757,18 @@ struct Inner {
     removals: std::sync::Mutex<BTreeMap<String, RemovalStep>>,
     /// The runner's shares folder (`runner::shares_dir`).
     shares: PathBuf,
+}
+
+/// What `GET /api/contexts` answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ContextsInfo {
+    /// The contexts this computer's config has.
+    pub contexts: Vec<String>,
+    /// The ones it does not have, which the form still offers (it adds them).
+    pub available: Vec<String>,
+    pub config_path: String,
+    /// The `repo_url_template` to start a new context from (the GitHub owner filled in when `gh` knows it).
+    pub default_template: String,
 }
 
 /// Asks osh which sandboxes exist.
@@ -790,7 +804,8 @@ impl Projects {
                 github: None,
                 dir: home.join(PROJECTS_DIR),
                 store,
-                contexts: cfg.contexts.clone(),
+                contexts: crate::config::LiveContexts::new(cfg.contexts.clone()),
+                config_lock: std::sync::Mutex::new(()),
                 gh,
                 changes,
                 lock: tokio::sync::Mutex::new(()),
@@ -1008,7 +1023,7 @@ impl Projects {
     pub async fn list(&self) -> Vec<ProjectEntry> {
         let i = self.inner.clone();
         let mut out = blocking(move || {
-            let mut out = list(&i.dir, &i.store.list(&Filter::default()), &i.contexts);
+            let mut out = list(&i.dir, &i.store.list(&Filter::default()), &i.contexts.snapshot());
             let stored = github_token::read_stored(&i.home);
             let now = OffsetDateTime::now_utc();
             for e in &mut out {
@@ -1105,12 +1120,63 @@ impl Projects {
             .map_err(|e| ProjectError::Io(format!("internal error: {e}")))?
     }
 
-    fn context(&self, c: Context) -> Result<&ContextConfig, ProjectError> {
+    fn context(&self, c: Context) -> Result<ContextConfig, ProjectError> {
         let key = context_key(c);
         self.inner
             .contexts
             .get(key)
-            .ok_or_else(|| ProjectError::Invalid(format!("no [contexts.{key}] in config")))
+            .ok_or_else(|| ProjectError::Invalid(self.missing_context(key)))
+    }
+
+    /// The error for a context this computer's config lacks.
+    fn missing_context(&self, key: &str) -> String {
+        crate::config::missing_context_text(key, &self.context_names(), Some(&self.inner.home))
+    }
+
+    /// The contexts, shared with the runner.
+    pub fn live_contexts(&self) -> crate::config::LiveContexts {
+        self.inner.contexts.clone()
+    }
+
+    /// What the new project form needs: the contexts this computer has, the ones it could
+    /// have, the config file, and the GitHub owner to prefill a new context's URL with.
+    pub async fn contexts_info(&self) -> ContextsInfo {
+        let have = self.context_names();
+        ContextsInfo {
+            available: crate::config::CONTEXT_NAMES
+                .iter()
+                .filter(|n| !have.iter().any(|h| h == *n))
+                .map(|n| n.to_string())
+                .collect(),
+            contexts: have,
+            config_path: self.config_path().display().to_string(),
+            default_template: crate::config::default_template(self.inner.gh.login().await.as_deref()),
+        }
+    }
+
+    /// Writes `[contexts.<name>]` to the config (see [`crate::config::add_context`]) and
+    /// makes it live: no restart.
+    pub fn add_context(&self, name: &str, template: &str) -> Result<ContextConfig, ProjectError> {
+        let _g = self.inner.config_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.inner.contexts.get(name).is_some() {
+            return Err(ProjectError::Exists(format!(
+                "this computer's config has [contexts.{name}] already"
+            )));
+        }
+        let c = crate::config::add_context(&self.inner.home, name, template)
+            .map_err(ProjectError::Invalid)?;
+        self.inner.contexts.insert(name, c.clone());
+        Ok(c)
+    }
+
+    /// The contexts this computer's config has.
+    pub fn context_names(&self) -> Vec<String> {
+        self.inner.contexts.names()
+    }
+
+    /// This computer's `config.toml`.
+    pub fn config_path(&self) -> PathBuf {
+        self.inner.home.join(crate::config::CONFIG_FILE)
     }
 
     fn changed(&self) {
@@ -1216,7 +1282,7 @@ impl Projects {
         self.changed();
         let counts = counts_for(&tickets, &n.name);
         Ok(Created {
-            project: file_entry(n.name.clone(), file, counts, &self.inner.contexts),
+            project: file_entry(n.name.clone(), file, counts, &self.inner.contexts.snapshot()),
             repo_url: cfg.repo_url(&n.name),
             ticket_id,
             clone_command: format!("gh repo clone {slug}"),
@@ -1310,7 +1376,7 @@ impl Projects {
         self.changed();
         let counts = counts_for(&tickets, &a.name);
         Ok(Added {
-            project: file_entry(a.name, file, counts, &self.inner.contexts),
+            project: file_entry(a.name, file, counts, &self.inner.contexts.snapshot()),
             note,
         })
     }

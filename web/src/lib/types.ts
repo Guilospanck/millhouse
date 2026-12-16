@@ -2,6 +2,15 @@ export type Status = 'backlog' | 'queued' | 'working' | 'needs_you' | 'in_review
 export type Priority = 'urgent' | 'high' | 'normal' | 'low'
 export type Context = 'personal' | 'work'
 
+/** `GET /api/contexts`: the contexts this computer's config has and could add. */
+export interface ContextsInfo {
+  contexts: string[]
+  available: string[]
+  config_path: string
+  /** The clone URL a new context starts from (the GitHub owner filled in when `gh` knows it). */
+  default_template: string
+}
+
 export interface Attachment {
   name: string
   media_type: string

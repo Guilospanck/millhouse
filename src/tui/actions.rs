@@ -8,7 +8,7 @@ use super::client::{Api, ApiErr, DoneKind, Msg};
 use super::clipboard::Clipboard;
 use super::computer_box::{ComputerForm, RemoveCompState, RemoveComputerBox};
 use super::editor::Editor;
-use super::forms::{JumpBox, ProjectForm, TicketForm};
+use super::forms::{ContextsKnown, JumpBox, ProjectForm, TicketForm};
 use super::image_box::{ImageBox, Phase as ImagePhase};
 use super::input::{Action, Dir, KeyCtx, Mouse, key_action};
 use super::layout::{Layout, Part};
@@ -81,6 +81,10 @@ pub trait ApiLike {
     async fn create(&self, n: &NewTicket) -> Result<Ticket, ApiErr>;
     async fn create_project(&self, p: &Value) -> Result<Value, ApiErr>;
     async fn add_project(&self, p: &Value) -> Result<Value, ApiErr>;
+    /// The contexts this computer's config has (`GET /api/contexts`).
+    async fn contexts(&self) -> Result<Value, ApiErr>;
+    /// Write `[contexts.<name>]` into the computer's config.
+    async fn add_context(&self, name: &str, template: &str) -> Result<Value, ApiErr>;
     async fn refresh_agent_setup(&self, project: &str) -> Result<Vec<Value>, ApiErr>;
     async fn add_comment(&self, id: &str, text: &str) -> Result<(), ApiErr>;
     /// Store the project's GitHub token; the answer lists the tickets queued.
@@ -133,6 +137,12 @@ impl ApiLike for Api {
     }
     async fn add_project(&self, p: &Value) -> Result<Value, ApiErr> {
         Api::add_project(self, p).await
+    }
+    async fn contexts(&self) -> Result<Value, ApiErr> {
+        Api::contexts(self).await
+    }
+    async fn add_context(&self, name: &str, template: &str) -> Result<Value, ApiErr> {
+        Api::add_context(self, name, template).await
     }
     async fn refresh_agent_setup(&self, project: &str) -> Result<Vec<Value>, ApiErr> {
         Api::refresh_agent_setup(self, project).await
@@ -305,6 +315,8 @@ pub enum Job {
         existing: bool,
         body: Value,
         name: String,
+        /// A context this computer's config lacks: its name and clone URL, written first.
+        context: Option<(String, String)>,
     },
     /// `R`: refresh the Claude setup in a project's sandboxes; it can take minutes. A
     /// failed sandbox is also left as a comment on `ticket`.
@@ -413,6 +425,8 @@ pub enum Call {
         code: String,
         answer: String,
     },
+    /// This computer's contexts, for the new project form.
+    Contexts,
     /// The playbook's text, for the editor.
     PlaybookText {
         project: String,
@@ -467,6 +481,7 @@ pub async fn run_call<A: ApiLike>(api: &A, call: &Call) -> Result<CallOk, ApiErr
             .image_confirm(project, code, answer)
             .await
             .map(CallOk::Value),
+        Call::Contexts => api.contexts().await.map(CallOk::Value),
         Call::PlaybookText { project } => api.playbook(project).await.and_then(as_value),
         Call::SavePlaybook { project, text, .. } => {
             api.save_playbook(project, text).await.and_then(as_value)
@@ -610,6 +625,14 @@ pub fn called(
                 Err(e) => app.set_flash(e.message, now),
             }
             app.needs_reload = true;
+        }
+        (Call::Contexts, r) => {
+            // The form may be gone or another overlay open by now: then nothing changes.
+            if let (Ok(CallOk::Value(v)), Some(Overlay::Project(f))) = (&r, ui.overlay.as_mut())
+                && let Some(k) = ContextsKnown::from_value(v)
+            {
+                f.set_known(k);
+            }
         }
         (Call::RemovalPreview { .. }, r) => match r {
             Ok(CallOk::Value(v)) => match RemoveBox::from_preview(&v) {
@@ -908,6 +931,7 @@ pub async fn run_api_job<A: ApiLike>(api: &A, job: &Job) -> Msg {
         existing,
         body,
         name,
+        context,
     } = job
     else {
         return Msg::Done {
@@ -915,6 +939,14 @@ pub async fn run_api_job<A: ApiLike>(api: &A, job: &Job) -> Msg {
             result: Err("not a server job".into()),
         };
     };
+    if let Some((c, t)) = context
+        && let Err(e) = api.add_context(c, t).await
+    {
+        return Msg::Done {
+            kind: DoneKind::Project,
+            result: Err(e.message),
+        };
+    }
     let r = if *existing {
         api.add_project(body).await
     } else {
@@ -1611,7 +1643,10 @@ impl<A: ApiLike> Actor<A> {
             Action::RemoveComputer(name) => {
                 ui.overlay = Some(Overlay::RemoveComputer(RemoveComputerBox::new(&name)))
             }
-            Action::NewProject => ui.overlay = Some(Overlay::Project(ProjectForm::new())),
+            Action::NewProject => {
+                ui.overlay = Some(Overlay::Project(ProjectForm::new()));
+                ask(app, ui, Call::Contexts);
+            }
             Action::RemoveProject => {
                 let Some(p) = app.project.clone() else {
                     return app.set_flash("no project selected", now);

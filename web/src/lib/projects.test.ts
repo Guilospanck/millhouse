@@ -78,3 +78,40 @@ describe('projectMarks', () => {
     expect(projectMarks(zero)).toEqual([])
   })
 })
+
+import rustForms from '../../../src/tui/forms.rs?raw'
+import { needsTemplate, templateError, templateHelp } from './projects'
+import type { ContextsInfo } from './types'
+
+describe('contexts in the new project form', () => {
+  const info: ContextsInfo = {
+    contexts: ['personal'],
+    available: ['work'],
+    config_path: '/h/config.toml',
+    default_template: 'https://github.com/me/{project}.git',
+  }
+
+  it('asks for a clone URL only for a context the config lacks', () => {
+    expect(needsTemplate(info, 'work')).toBe(true)
+    expect(needsTemplate(info, 'personal')).toBe(false)
+    expect(needsTemplate(info, '')).toBe(false)
+    expect(needsTemplate(null, 'work')).toBe(false)
+  })
+
+  it('says what the terminal app says', () => {
+    expect(templateHelp('work', '/h/config.toml')).toBe(
+      "work is not in this computer's config: saving adds [contexts.work] to /h/config.toml",
+    )
+    expect(rustForms).toContain("{context} is not in this computer's config: saving adds [contexts.{context}] to {config_path}")
+  })
+
+  it('checks the URL as the server does', () => {
+    expect(templateError('https://github.com/me/{project}.git')).toBeNull()
+    expect(templateError('git@github.com:me/{project}.git')).toBeNull()
+    expect(templateError('')).toContain('empty')
+    expect(templateError('https://github.com/me/repo.git')).toContain('{project}')
+    expect(templateError('https://github.com/me/{project}/{project}')).toContain('{project}')
+    expect(templateError('https://github.com/<owner>/{project}.git')).toContain('<owner>')
+    expect(templateError('ftp://x/{project}')).toContain('clone URL')
+  })
+})

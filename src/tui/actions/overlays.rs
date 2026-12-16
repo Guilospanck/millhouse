@@ -339,6 +339,7 @@ impl<A: ApiLike> Actor<A> {
                             existing,
                             body,
                             name: f.name.trim().to_string(),
+                            context: f.new_context(),
                         });
                         ui.pending_project = Some(f);
                     }

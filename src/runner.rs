@@ -483,6 +483,24 @@ fn rank(p: Priority) -> u8 {
     }
 }
 
+impl<T: OshTransport> Runner<T> {
+    /// The error for a project whose context this computer's config lacks.
+    fn missing_context(&self, c: Context) -> String {
+        let home = self.inner.projects_dir.as_deref().and_then(Path::parent);
+        crate::config::missing_context_text(context_name(c), &self.contexts().names(), home)
+    }
+
+    /// The contexts now: the config's, or the shared set once [`Runner::set_contexts`] gave one.
+    fn contexts(&self) -> crate::config::LiveContexts {
+        self.inner.contexts.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Reads the contexts from `live`, which the server adds to while it runs.
+    pub fn set_contexts(&self, live: crate::config::LiveContexts) {
+        *self.inner.contexts.lock().unwrap_or_else(|e| e.into_inner()) = live;
+    }
+}
+
 fn context_name(c: Context) -> &'static str {
     match c {
         Context::Personal => "personal",
@@ -899,6 +917,8 @@ struct Inner<T: OshTransport> {
     /// The tickets' interactive sessions, through `osh`.
     ctl: SessionCtl<T>,
     cfg: Config,
+    /// The contexts, read through here (not `cfg.contexts`) so one added while running is seen.
+    contexts: Mutex<crate::config::LiveContexts>,
     state: RunnerState,
     poll: Duration,
     /// Tickets with a run in progress. An id is inserted under the lock before its run is
@@ -1324,6 +1344,7 @@ impl<T: OshTransport> Runner<T> {
                 store,
                 ctl: SessionCtl::new(osh.clone()),
                 osh,
+                contexts: Mutex::new(crate::config::LiveContexts::new(cfg.contexts.clone())),
                 cfg,
                 state,
                 poll: poll_interval,
@@ -3462,11 +3483,10 @@ impl<T: OshTransport> Runner<T> {
             .ok_or("ticket has no project")?;
         let (project, file) = self.project_file(project)?;
         let ctx = self
-            .inner
-            .cfg
-            .context(file.context)
-            .ok_or_else(|| format!("no [contexts.{}] in config", context_name(file.context)))?;
-        Ok((file.context, ctx.clone(), project, file.repo_url))
+            .contexts()
+            .get(context_name(file.context))
+            .ok_or_else(|| self.missing_context(file.context))?;
+        Ok((file.context, ctx, project, file.repo_url))
     }
 
     /// The file of registered project `project`, read now. The name is matched without
@@ -6718,9 +6738,7 @@ impl<T: OshTransport> Runner<T> {
 
     /// The Claude providers context `c` lists: those named [`CLAUDE_PROVIDER`].
     fn claude_providers(&self, c: Context) -> Vec<String> {
-        self.inner
-            .cfg
-            .contexts
+        self.contexts()
             .get(context_name(c))
             .map(|cc| {
                 cc.providers
@@ -7839,6 +7857,7 @@ pub async fn start(
     changes: broadcast::Sender<()>,
     status: RunnerStatus,
     agent_setup: Option<AgentSetup>,
+    contexts: crate::config::LiveContexts,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<JoinHandle<()>, String> {
     let token_path = home.join(&cfg.osh.token_file);
@@ -7876,6 +7895,7 @@ pub async fn start(
         poll,
         extras,
     );
+    runner.set_contexts(contexts);
     // A pasted Claude token goes to `osh mcp provider update` on stdin.
     runner.set_provider_update(Arc::new(crate::setup::guided::OshProviderAdd {
         program: cfg.osh.program.display().to_string(),

@@ -815,6 +815,17 @@ impl Api {
         Ok(())
     }
 
+    /// This computer's contexts, the ones it could add and the config file.
+    pub async fn contexts(&self) -> Result<Value, ApiErr> {
+        self.get("/api/contexts").await
+    }
+
+    /// Write `[contexts.<name>]` into this computer's config.
+    pub async fn add_context(&self, name: &str, template: &str) -> Result<Value, ApiErr> {
+        let body = serde_json::json!({"name": name, "repo_url_template": template});
+        self.post("/api/contexts", Some(&body), CALL_WAIT).await
+    }
+
     /// Add a project that already has a repository.
     pub async fn add_project(&self, p: &Value) -> Result<Value, ApiErr> {
         self.post("/api/projects/existing", Some(p), PROJECT_WAIT)

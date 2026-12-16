@@ -91,6 +91,11 @@ enum Command {
         #[command(subcommand)]
         command: ProjectCmd,
     },
+    /// Add a context to this computer's config (asks the running server; no restart).
+    Context {
+        #[command(subcommand)]
+        command: ContextCmd,
+    },
     /// Open the terminal app (asks the running server).
     Tui {
         /// Show the board of this computer from `computers.toml` (default: this computer).
@@ -186,6 +191,19 @@ enum ComputersCmd {
     },
     /// Remove a computer from computers.toml (its tickets and server there are untouched).
     Remove { name: String },
+}
+
+#[derive(Subcommand)]
+enum ContextCmd {
+    /// Write `[contexts.<name>]` into config.toml, keeping the rest of the file.
+    Add {
+        #[arg(value_parser = ["personal", "work"])]
+        name: String,
+        /// The clone URL with {project} where the project name goes, for example
+        /// https://github.com/<owner>/{project}.git.
+        #[arg(long, value_name = "URL")]
+        repo_url_template: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -286,6 +304,7 @@ fn need_of(c: Option<&Command>) -> Option<Need> {
             | Command::Answer { .. }
             | Command::Move { .. }
             | Command::Project { .. }
+            | Command::Context { .. }
             | Command::Follow { .. }
             | Command::Computers { .. }
             | Command::Mcp {
@@ -987,6 +1006,69 @@ async fn remove_project(name: &str, yes: bool) -> std::io::Result<ExitCode> {
     }
 }
 
+/// What a project command says when this computer has no `name` context and cannot ask.
+fn context_command_text(name: &str, default_template: &str) -> String {
+    format!(
+        "this computer's config has no [contexts.{name}]; add it with: millhouse context add {name} --repo-url-template '{default_template}'"
+    )
+}
+
+/// Asks for the clone URL of a context the config lacks; an empty answer takes `default`
+/// unless it still holds the `<owner>` placeholder.
+fn ask_template(
+    name: &str,
+    default: &str,
+    input: &mut dyn std::io::BufRead,
+    out: &mut dyn Write,
+) -> std::io::Result<String> {
+    writeln!(out, "this computer's config has no [contexts.{name}]; it needs a clone URL.")?;
+    write!(out, "repo_url_template, {{project}} is the project name [{default}]: ")?;
+    out.flush()?;
+    let mut line = String::new();
+    input.read_line(&mut line)?;
+    let line = line.trim();
+    Ok(if line.is_empty() { default.to_string() } else { line.to_string() })
+}
+
+/// Makes sure this computer has context `name`: asks for its URL in a terminal and writes it;
+/// without a terminal fails with the command to run.
+async fn ensure_context(name: &str) -> std::io::Result<()> {
+    let v = call_server("GET", "/api/contexts", None, ANSWER_WAIT).await?;
+    if v["contexts"].as_array().is_some_and(|c| c.iter().any(|n| n == name)) {
+        return Ok(());
+    }
+    let default = v["default_template"].as_str().unwrap_or("https://github.com/<owner>/{project}.git");
+    if !std::io::stdin().is_terminal() {
+        return Err(std::io::Error::other(context_command_text(name, default)));
+    }
+    let t = ask_template(name, default, &mut std::io::stdin().lock(), &mut std::io::stdout())?;
+    call_server(
+        "POST",
+        "/api/contexts",
+        Some(&serde_json::json!({"name": name, "repo_url_template": t})),
+        ANSWER_WAIT,
+    )
+    .await?;
+    println!("added [contexts.{name}] to this computer's config");
+    Ok(())
+}
+
+async fn context(command: ContextCmd) -> std::io::Result<ExitCode> {
+    let ContextCmd::Add {
+        name,
+        repo_url_template,
+    } = command;
+    call_server(
+        "POST",
+        "/api/contexts",
+        Some(&serde_json::json!({"name": name, "repo_url_template": repo_url_template})),
+        ANSWER_WAIT,
+    )
+    .await?;
+    println!("added [contexts.{name}] to this computer's config");
+    Ok(ExitCode::SUCCESS)
+}
+
 async fn project(command: ProjectCmd) -> std::io::Result<ExitCode> {
     match command {
         ProjectCmd::Remove { name, yes } => return remove_project(&name, yes).await,
@@ -1003,6 +1085,7 @@ async fn project(command: ProjectCmd) -> std::io::Result<ExitCode> {
             description,
             public,
         } => {
+            ensure_context(&context).await?;
             let body = serde_json::json!({
                 "name": name,
                 "context": context,
@@ -1021,6 +1104,7 @@ async fn project(command: ProjectCmd) -> std::io::Result<ExitCode> {
             repo_url,
             description,
         } => {
+            ensure_context(&context).await?;
             let body = serde_json::json!({
                 "name": name,
                 "context": context,
@@ -1380,6 +1464,8 @@ async fn serve(tickets_dir: Option<PathBuf>, detached: bool) -> std::io::Result<
             }),
         });
     }
+    // The runner reads the contexts the projects add to while the server runs.
+    let live_contexts = projects.live_contexts();
     let shutdown = tokio_util::sync::CancellationToken::new();
     // The other computers' boards, for the web page: tunnels opened on first use.
     let remotes = millhouse::computers::remotes::Remotes::new(home.clone());
@@ -1429,6 +1515,7 @@ async fn serve(tickets_dir: Option<PathBuf>, detached: bool) -> std::io::Result<
         changes,
         status.clone(),
         agent_setup,
+        live_contexts,
         shutdown.clone(),
     )
     .await
@@ -1557,6 +1644,7 @@ async fn run_main() -> ExitCode {
         Command::Answer { ticket_id, text } => answer(&ticket_id, &text).await,
         Command::Move { ticket_id, project } => move_ticket(&ticket_id, &project).await,
         Command::Project { command } => project(command).await,
+        Command::Context { command } => context(command).await,
         Command::Tui { computer } => {
             // Without a terminal `run` says so; no server is started for that.
             if interactive()
@@ -1608,6 +1696,34 @@ async fn run_main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_context_prompt_takes_the_default_or_what_was_typed() {
+        let d = "https://github.com/octo/{project}.git";
+        let mut out = Vec::new();
+        assert_eq!(ask_template("work", d, &mut &b"\n"[..], &mut out).unwrap(), d);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("no [contexts.work]") && text.contains(&format!("[{d}]: ")), "{text}");
+        let typed = "git@github.com:acme/{project}.git";
+        assert_eq!(
+            ask_template("work", d, &mut format!("  {typed} \n").as_bytes(), &mut Vec::new())
+                .unwrap(),
+            typed
+        );
+    }
+
+    #[test]
+    fn without_a_terminal_the_missing_context_says_the_exact_command() {
+        assert_eq!(
+            context_command_text("work", "https://github.com/octo/{project}.git"),
+            "this computer's config has no [contexts.work]; add it with: millhouse context add work --repo-url-template 'https://github.com/octo/{project}.git'"
+        );
+        let c = Cli::try_parse_from([
+            "millhouse", "context", "add", "work", "--repo-url-template", "https://x/{project}",
+        ]);
+        assert!(c.is_ok());
+        assert!(Cli::try_parse_from(["millhouse", "context", "add", "home", "--repo-url-template", "x"]).is_err());
+    }
+
     use super::*;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

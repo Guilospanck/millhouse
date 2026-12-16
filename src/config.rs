@@ -168,6 +168,159 @@ pub struct ContextConfig {
     pub stage_max_secs: Option<u64>,
 }
 
+/// The contexts a computer can have: the names a project's `context` takes.
+pub const CONTEXT_NAMES: [&str; 2] = ["personal", "work"];
+
+/// The `repo_url_template` a new context starts from, given the GitHub owner when known.
+pub fn default_template(owner: Option<&str>) -> String {
+    format!("https://github.com/{}/{{project}}.git", owner.unwrap_or("<owner>"))
+}
+
+/// The error for a project in a context this computer's config does not have. It says
+/// which field the context needs and where to give it.
+pub fn missing_context_text(key: &str, configured: &[String], home: Option<&Path>) -> String {
+    let path = config_path_text(home);
+    let mut text = format!(
+        "this computer's config has no [contexts.{key}]; it needs repo_url_template (for example \"{}\"): add it with `millhouse context add {key} --repo-url-template <url>`, in the new project form, or in {path} (see README \"Contexts\")",
+        default_template(None)
+    );
+    if !configured.is_empty() {
+        text.push_str(" or pick ");
+        text.push_str(&configured.join(" or "));
+    }
+    text
+}
+
+fn config_path_text(home: Option<&Path>) -> String {
+    home.map(Path::to_path_buf)
+        .or_else(|| default_home().ok())
+        .map(|h| h.join(CONFIG_FILE).display().to_string())
+        .unwrap_or_else(|| CONFIG_FILE.to_string())
+}
+
+/// What `[contexts.<name>]` takes when millhouse writes it: only the clone URL is asked for;
+/// the image and providers are the defaults `personal` has.
+pub fn check_new_context(name: &str, template: &str) -> Result<String, String> {
+    if !CONTEXT_NAMES.contains(&name) {
+        return Err(format!("the context is personal or work, not {name:?}"));
+    }
+    let t = template.trim();
+    if t.is_empty() {
+        return Err("repo_url_template is empty".into());
+    }
+    if t.chars().any(char::is_control) {
+        return Err("repo_url_template has a control character".into());
+    }
+    if t.contains("<owner>") {
+        return Err("repo_url_template still has <owner>: put the GitHub owner there".into());
+    }
+    if t.matches("{project}").count() != 1 {
+        return Err("repo_url_template needs {project} once, where the project name goes".into());
+    }
+    if !(t.starts_with("https://") || t.starts_with("http://") || t.starts_with("ssh://") || t.starts_with("git@")) {
+        return Err("repo_url_template is a clone URL: https://..., ssh://... or git@host:...".into());
+    }
+    Ok(t.to_string())
+}
+
+/// Adds `[contexts.<name>]` to `<home>/config.toml`: the new table is appended to the file as
+/// it is (other tables, comments and order stay), checked by parsing the whole result, and
+/// written through a temp file and a rename. Refuses a name the file has and a bad value.
+pub fn add_context(home: &Path, name: &str, template: &str) -> Result<ContextConfig, String> {
+    let template = check_new_context(name, template)?;
+    let path = home.join(CONFIG_FILE);
+    let old = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let before: Config = toml::from_str(&old).map_err(|e| format!("{}: {e}", path.display()))?;
+    if toml::from_str::<toml::Table>(&old)
+        .ok()
+        .and_then(|t| t.get("contexts").and_then(|c| c.as_table()).map(|c| c.contains_key(name)))
+        == Some(true)
+    {
+        return Err(format!("{} already has [contexts.{name}]", path.display()));
+    }
+    let ctx = ContextConfig {
+        repo_url_template: template,
+        ..ContextConfig::personal_default()
+    };
+    let q = |s: &str| toml::Value::String(s.to_string()).to_string();
+    let table = |name: &str, c: &ContextConfig| {
+        format!(
+            "\n[contexts.{name}]\nrepo_url_template = {}\nimage = {}\nproviders = [{}]\n",
+            q(&c.repo_url_template),
+            q(&c.image),
+            c.providers.iter().map(|p| q(p)).collect::<Vec<_>>().join(", ")
+        )
+    };
+    let mut text = old.clone();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    // A file with no `contexts` table has `personal` implied; once it has one, only what it
+    // lists exists, so the implied one is written out.
+    let has_table = toml::from_str::<toml::Table>(&old).is_ok_and(|t| t.contains_key("contexts"));
+    if !has_table && name != "personal" {
+        text.push_str(&table("personal", &ContextConfig::personal_default()));
+    }
+    text.push_str(&table(name, &ctx));
+    let mut parsed: toml::Table =
+        toml::from_str(&text).map_err(|e| format!("{}: the new table does not fit: {e}", path.display()))?;
+    drop_token_env_var(&mut parsed);
+    let after: Config = parsed
+        .try_into()
+        .map_err(|e: toml::de::Error| format!("{}: the new table does not fit: {e}", path.display()))?;
+    // Every context the file had (the implicit `personal` included) is still there as it was.
+    if after.contexts.get(name) != Some(&ctx)
+        || before.contexts.iter().any(|(k, v)| after.contexts.get(k) != Some(v))
+    {
+        return Err(format!("{}: the new table does not read back as given", path.display()));
+    }
+    write_file_atomic(&path, &text).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(ctx)
+}
+
+/// Writes `text` to `path` through a temp file in the same folder and a rename, keeping the
+/// file's mode (owner-only for a new one).
+fn write_file_atomic(path: &Path, text: &str) -> io::Result<()> {
+    let mode = fs::metadata(path).map(|m| m.permissions().mode() & 0o777).unwrap_or(0o600);
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".tmp-{}", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    let _ = fs::remove_file(&tmp);
+    let result = (|| {
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// The contexts of the running server, shared by what reads them (the projects and the
+/// runner) so a context added while it runs is seen at once.
+#[derive(Debug, Clone, Default)]
+pub struct LiveContexts(std::sync::Arc<std::sync::RwLock<BTreeMap<String, ContextConfig>>>);
+
+impl LiveContexts {
+    pub fn new(contexts: BTreeMap<String, ContextConfig>) -> LiveContexts {
+        LiveContexts(std::sync::Arc::new(std::sync::RwLock::new(contexts)))
+    }
+    pub fn snapshot(&self) -> BTreeMap<String, ContextConfig> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    pub fn get(&self, key: &str) -> Option<ContextConfig> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).get(key).cloned()
+    }
+    pub fn names(&self) -> Vec<String> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).keys().cloned().collect()
+    }
+    pub fn insert(&self, name: &str, c: ContextConfig) {
+        self.0.write().unwrap_or_else(|e| e.into_inner()).insert(name.to_string(), c);
+    }
+}
+
 fn default_contexts() -> BTreeMap<String, ContextConfig> {
     BTreeMap::from([("personal".to_string(), ContextConfig::personal_default())])
 }
@@ -663,6 +816,95 @@ mod tests {
         assert_eq!(c2.port, 9000);
         assert_eq!(c2.max_attachment_mb, 25);
         assert_eq!(c2.max_attachment_bytes(), 25 * 1024 * 1024);
+    }
+
+    #[test]
+    fn add_context_appends_the_table_and_keeps_the_rest_of_the_file() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("config.toml");
+        let old = "# my notes\ntickets_dir = \"/t\"  # here\nport = 9000\n\n[contexts.personal]\nrepo_url_template = \"x/{project}\"\n";
+        std::fs::write(&path, old).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let c = add_context(d.path(), "work", "https://github.com/acme/{project}.git").unwrap();
+        assert_eq!(c.image, "claude-code:latest");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with(old), "{text}");
+        let cfg = Config::load(d.path()).unwrap();
+        assert_eq!(cfg.port, 9000);
+        assert_eq!(
+            cfg.contexts["work"].repo_url_template,
+            "https://github.com/acme/{project}.git"
+        );
+        assert_eq!(cfg.contexts["personal"].repo_url_template, "x/{project}");
+        assert_eq!(cfg.contexts["work"], c);
+        // the file keeps its mode
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        // no temp file is left
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn add_context_refuses_a_context_the_file_has_and_bad_values() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("config.toml");
+        let old = "tickets_dir = \"/t\"\n[contexts.work]\nrepo_url_template = \"x/{project}\"\n";
+        std::fs::write(&path, old).unwrap();
+        let e = add_context(d.path(), "work", "https://github.com/a/{project}.git").unwrap_err();
+        assert!(e.contains("already has [contexts.work]"), "{e}");
+        for (name, t, want) in [
+            ("home", "https://github.com/a/{project}.git", "personal or work"),
+            ("personal", "", "empty"),
+            ("personal", "https://github.com/a/repo.git", "{project}"),
+            ("personal", "https://github.com/a/{project}/{project}", "{project}"),
+            ("personal", "https://github.com/<owner>/{project}.git", "<owner>"),
+            ("personal", "ftp://x/{project}", "clone URL"),
+            ("personal", "https://x/{project}\n[osh]", "control"),
+        ] {
+            let e = add_context(d.path(), name, t).unwrap_err();
+            assert!(e.contains(want), "{name} {t}: {e}");
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
+    }
+
+    #[test]
+    fn add_context_writes_a_value_with_quotes_so_it_reads_back_or_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("config.toml"), "tickets_dir = \"/t\"\n").unwrap();
+        let t = "https://x/a\"b/{project}";
+        let c = add_context(d.path(), "work", t).unwrap();
+        assert_eq!(Config::load(d.path()).unwrap().contexts["work"], c);
+        assert_eq!(c.repo_url_template, t);
+    }
+
+    #[test]
+    fn a_file_without_a_contexts_table_keeps_its_implied_personal() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("config.toml"), "tickets_dir = \"/t\"\n").unwrap();
+        add_context(d.path(), "work", "https://github.com/a/{project}.git").unwrap();
+        let c = Config::load(d.path()).unwrap();
+        assert_eq!(c.contexts["personal"], ContextConfig::personal_default());
+        assert_eq!(c.contexts.len(), 2);
+    }
+
+    #[test]
+    fn the_missing_context_error_names_the_field_the_command_and_the_others() {
+        let t = missing_context_text("work", &["personal".to_string()], Some(Path::new("/h")));
+        assert_eq!(
+            t,
+            "this computer's config has no [contexts.work]; it needs repo_url_template (for example \"https://github.com/<owner>/{project}.git\"): add it with `millhouse context add work --repo-url-template <url>`, in the new project form, or in /h/config.toml (see README \"Contexts\") or pick personal"
+        );
+        assert!(!missing_context_text("work", &[], Some(Path::new("/h"))).contains("or pick"));
+    }
+
+    #[test]
+    fn live_contexts_show_an_added_context_to_every_holder() {
+        let a = LiveContexts::new(default_contexts());
+        let b = a.clone();
+        assert_eq!(b.names(), ["personal"]);
+        a.insert("work", ContextConfig::personal_default());
+        assert_eq!(b.names(), ["personal", "work"]);
+        assert!(b.get("work").is_some() && b.get("x").is_none());
     }
 
     #[test]
