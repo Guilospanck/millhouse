@@ -24,6 +24,7 @@
     usedShort,
   } from './contexts'
   import { clean } from './project-actions'
+  import { contextColor } from './theme'
   import { templateError } from './projects'
   import type { ContextsInfo } from './types'
 
@@ -285,7 +286,7 @@
         <p class="faint">{CONTEXTS_NOTE}</p>
         {#if details && cur}
           <div class="rows" aria-label={`Settings of ${cur.name}`}>
-            <div class="frow ro"><span class="lab">name</span><span class="val">{cur.name}</span></div>
+            <div class="frow ro"><span class="lab">name</span><span class="val cname" style:color={contextColor(cur.name)}>{cur.name}</span></div>
             {#each FIELDS as f, i (f.key)}
               {#if mode.kind === 'field' && i === field}
                 <div class="frow at">
@@ -330,7 +331,7 @@
             {#each rows as r, i (r.name)}
               <!-- svelte-ignore a11y_click_events_have_key_events -->
               <div class="row" class:at={i === at} role="option" tabindex="-1" aria-selected={i === at} onclick={() => ((at = i), (details = true), (field = 0))}>
-                <span class="name">{i === at ? '>' : ' '} {r.name}</span> <span class="faint">{usedShort(r)}</span>
+                <span class="mark">{i === at ? '> ' : '  '}</span><span class="cname" style:color={contextColor(r.name)}>{r.name}</span><span class="faint used">{'  '}{usedShort(r)}</span>
               </div>
             {/each}
             {#if info && rows.length === 0}<p class="faint">no contexts in the config</p>{/if}
@@ -338,7 +339,7 @@
         {/if}
         {#if message}<p class="note" role="alert">{message}</p>{/if}
         {#if mode.kind === 'add'}
-          <p class="faint">clone URL for the new {mode.name} context</p>
+          <p class="faint">clone URL for the new <span class="cname" style:color={contextColor(mode.name)}>{mode.name}</span> context</p>
           <label class="row2"><span class="lab">url</span><input class="fld" aria-label="Clone URL of the new context" bind:value={template} onkeydown={(e) => e.key === 'Enter' && (e.preventDefault(), void add())} /></label>
           <div class="dfoot">
             <span class="hintline">enter adds it · esc cancels</span>
@@ -384,6 +385,25 @@
   }
   .row {
     cursor: pointer;
+    display: flex;
+    white-space: pre;
+  }
+  .row .mark {
+    font-weight: 700;
+    color: var(--bright, inherit);
+    flex: none;
+  }
+  .row .used {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .cname {
+    font-weight: 700;
+    flex: none;
+  }
+  .frow.ro .val.cname {
+    font-weight: 700;
   }
   .row.at,
   .frow.at {

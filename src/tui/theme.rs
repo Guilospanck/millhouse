@@ -96,6 +96,28 @@ pub fn tile_color(project: &str) -> Color {
     paint(TILES[(h as usize) % TILES.len()])
 }
 
+/// The colour of a context, fixed by its name (not `tile_color`: orange means "needs you"):
+/// personal blue, work green; any other name is plain bright.
+pub const CONTEXT_PERSONAL: u32 = 0x7aa2f7;
+pub const CONTEXT_WORK: u32 = 0x9ece6a;
+
+pub fn context_hex(name: &str) -> u32 {
+    match name {
+        "personal" => CONTEXT_PERSONAL,
+        "work" => CONTEXT_WORK,
+        _ => BRIGHT,
+    }
+}
+
+pub fn context_color(name: &str) -> Color {
+    paint(context_hex(name))
+}
+
+/// A context's name: bold, in its colour.
+pub fn context_style(name: &str) -> Style {
+    bold(context_hex(name))
+}
+
 /// Foreground `hex`; the background comes from what is drawn under it.
 pub fn fg(hex: u32) -> Style {
     Style::default().fg(paint(hex))
@@ -276,6 +298,15 @@ mod tests {
         assert_eq!(meter_color(0.8), AMBER);
         assert_eq!(meter_color(0.95), FAILED);
         assert_eq!(meter_color(0.79), WORKING);
+    }
+
+    #[test]
+    fn contexts_have_their_own_fixed_colours() {
+        assert_eq!(context_hex("personal"), 0x7aa2f7);
+        assert_eq!(context_hex("work"), 0x9ece6a);
+        assert_eq!(context_color("work"), paint(0x9ece6a));
+        assert_ne!(context_hex("personal"), NEEDS_YOU);
+        assert_ne!(context_hex("work"), NEEDS_YOU);
     }
 
     #[test]

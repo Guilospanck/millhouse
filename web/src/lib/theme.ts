@@ -54,3 +54,10 @@ export const ANSI = {
   brightCyan: '#a4e0ff',
   brightWhite: '#f2f4f8',
 } as const
+
+/** A context's own colour, fixed by its name (`context_hex` in src/tui/theme.rs); not a tile colour, orange means "needs you". */
+export const CONTEXT_COLORS: Readonly<Record<string, string>> = { personal: '#7aa2f7', work: '#9ece6a' }
+
+export function contextColor(name: string): string {
+  return CONTEXT_COLORS[name] ?? '#f2f4f8'
+}

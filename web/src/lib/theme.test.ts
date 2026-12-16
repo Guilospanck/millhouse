@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import css from '../app.css?raw'
-import { ANSI, TILES, contrast, tileColor, tileLetter } from './theme'
+import rust from '../../../src/tui/theme.rs?raw'
+import { ANSI, CONTEXT_COLORS, TILES, contextColor, contrast, tileColor, tileLetter } from './theme'
 
 function token(name: string): string {
   const root = css.match(/:root\s*{([^}]*)}/)![1]
@@ -16,6 +17,15 @@ describe('theme', () => {
     expect(tileColor('larkspur')).toBe('#ff9e64')
     expect(tileColor('millhouse')).toBe('#ff9e64')
     expect(TILES.includes(tileColor(''))).toBe(true)
+  })
+
+  it('contextColor matches the TUI and is not orange', () => {
+    expect(contextColor('personal')).toBe('#7aa2f7')
+    expect(contextColor('work')).toBe('#9ece6a')
+    expect(contextColor('other')).toBe('#f2f4f8')
+    expect(rust).toContain('pub const CONTEXT_PERSONAL: u32 = 0x7aa2f7;')
+    expect(rust).toContain('pub const CONTEXT_WORK: u32 = 0x9ece6a;')
+    for (const c of Object.values(CONTEXT_COLORS)) expect(c).not.toBe('#ff9e64')
   })
 
   it('tileLetter', () => {

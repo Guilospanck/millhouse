@@ -605,21 +605,7 @@ fn contexts_lines(b: &ContextsBox, w: usize) -> Vec<Line<'static>> {
         Some(r) => context_details(&mut v, b, r, w),
         None => {
             for (i, r) in b.rows.iter().enumerate() {
-                let at = i == b.cursor;
-                let style = if at {
-                    theme::bold(theme::BRIGHT)
-                } else {
-                    theme::text()
-                };
-                let text = format!(
-                    "{} {}  {}",
-                    if at { ">" } else { " " },
-                    r.name,
-                    r.used_short()
-                );
-                for l in wrap_hard(&text, w, "    ") {
-                    v.push(Line::styled(l, style));
-                }
+                v.push(context_row(r, i == b.cursor, w));
             }
             if b.rows.is_empty() {
                 v.push(Line::styled("no contexts in the config", theme::faint()));
@@ -633,10 +619,11 @@ fn contexts_lines(b: &ContextsBox, w: usize) -> Vec<Line<'static>> {
     v.push(Line::raw(""));
     match &b.phase {
         ContextsPhase::Adding { name, field } => {
-            v.push(Line::styled(
-                format!("clone URL for the new {name} context"),
-                theme::faint(),
-            ));
+            v.push(Line::from(vec![
+                Span::styled("clone URL for the new ", theme::faint()),
+                Span::styled(name.clone(), theme::context_style(name)),
+                Span::styled(" context", theme::faint()),
+            ]));
             v.push(Line::from(vec![
                 Span::styled("url  ", theme::faint()),
                 Span::styled(field.window(w.saturating_sub(5)), theme::text()),
@@ -653,6 +640,19 @@ fn contexts_lines(b: &ContextsBox, w: usize) -> Vec<Line<'static>> {
         _ => v.extend(keys_lines(&b.hint(), w)),
     }
     v
+}
+
+/// One line of the contexts list: the marker column, the name in its colour, then the
+/// faint "used by" words, which are the only part cut (with a `…`) when the line is too wide.
+fn context_row(r: &contexts_box::Row, at: bool, w: usize) -> Line<'static> {
+    theme::fit_line(
+        Line::from(vec![
+            Span::styled(if at { "> " } else { "  " }, theme::bold(theme::BRIGHT)),
+            Span::styled(r.name.clone(), theme::context_style(&r.name)),
+            Span::styled(format!("  {}", r.used_short()), theme::faint()),
+        ]),
+        w,
+    )
 }
 
 /// The rows of one context: name, its settings (the cursor on an editable one, which is
@@ -674,7 +674,7 @@ fn context_details(v: &mut Vec<Line<'static>>, b: &ContextsBox, r: &contexts_box
             ]));
         }
     };
-    row(v, "  ", "name", &r.name, theme::faint());
+    row(v, "  ", "name", &r.name, theme::context_style(&r.name));
     for (i, (_, label, help)) in contexts_box::FIELDS.iter().enumerate() {
         let at = i == b.field;
         match &b.phase {
@@ -1457,8 +1457,8 @@ mod tests {
         let s = screen(&Overlay::Contexts(b), 70, 30);
         for want in [
             "shared settings for a group of projects",
-            "> personal used by: 2 projects",
-            "work (no project)",
+            "> personal  used by: 2 projects",
+            "  work  (no project)",
             "j/k move",
             "enter opens",
             "e edit as text",
@@ -1469,6 +1469,39 @@ mod tests {
             !s.contains("claude-code:latest") && !s.contains("x remove"),
             "{s}"
         );
+    }
+
+    #[test]
+    fn a_context_row_keeps_its_indent_gap_and_colours() {
+        let b = contexts_sample();
+        let at = context_row(&b.rows[0], true, 70);
+        let un = context_row(&b.rows[1], false, 70);
+        let text = |l: &Line| {
+            l.spans
+                .iter()
+                .map(|s| s.content.to_string())
+                .collect::<String>()
+        };
+        assert_eq!(text(&at), "> personal  used by: 2 projects");
+        assert_eq!(text(&un), "  work  (no project)");
+        assert_eq!(un.spans[0].style, theme::bold(theme::BRIGHT));
+        assert_eq!(at.spans[1].style, theme::bold(theme::CONTEXT_PERSONAL));
+        assert_eq!(un.spans[1].style, theme::bold(theme::CONTEXT_WORK));
+        assert_eq!(un.spans[2].style, theme::faint());
+    }
+
+    #[test]
+    fn a_wide_context_row_cuts_only_the_used_by_words() {
+        let b = contexts_sample();
+        for w in [60usize, 80, 14] {
+            let l = context_row(&b.rows[0], true, w);
+            let t: String = l.spans.iter().map(|s| s.content.to_string()).collect();
+            assert!(t.chars().count() <= w, "{w}: {t}");
+            assert!(t.starts_with("> personal"), "{w}: {t}");
+        }
+        let l = context_row(&b.rows[0], true, 14);
+        assert_eq!(l.spans[1].content, "personal");
+        assert!(l.spans.last().unwrap().content.ends_with('…'));
     }
 
     #[test]
