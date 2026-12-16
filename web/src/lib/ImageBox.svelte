@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import Pane from './Pane.svelte'
+  import Rich from './Rich.svelte'
   import { dialogFocus } from './dialog-focus'
   import { MAX_TYPED, armedLines, imageHint, imageKey, imageLines, imageTyped, label } from './image-box'
   import type { ImageBox, Out } from './image-box'
@@ -72,9 +73,9 @@
       onkeydown={keydown}
     >
       <div class="text" bind:this={body}>
-        {#each lines as l, i (i)}<div class="line {tone(l)}">{l || ' '}</div>{/each}
+        {#each lines as l, i (i)}<div class="line {tone(l)}">{#if l}<Rich text={l} />{:else}{' '}{/if}</div>{/each}
       </div>
-      {#if box.error}<p class="err" role="alert">{box.error}</p>{/if}
+      {#if box.error}<p class="err" role="alert"><Rich text={box.error} /></p>{/if}
       {#if box.phase.kind === 'armed'}
         {@const armed = armedLines(box)}
         <label class="ask err">

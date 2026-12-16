@@ -12656,7 +12656,7 @@ mod image_flow {
         assert!(m.contains(docker), "osh's own text stays: {m}");
         // The hint names what this computer has, so it is checked against the same lookup.
         let hint = format!(
-            "({})",
+            "\n{}",
             millhouse::runtime_hint::start_hint(
                 millhouse::runtime_hint::Runtime::Docker,
                 std::env::consts::OS

@@ -20,6 +20,7 @@ pub mod notify;
 pub mod pane;
 pub mod reader;
 pub mod remove_box;
+pub mod rich;
 pub mod run;
 pub mod secret_field;
 pub mod setup;

@@ -103,7 +103,7 @@ impl ToolchainsBox {
             context_image: v["context_image"].as_str().map(clean),
             note: v["runtime_note"]
                 .as_str()
-                .map(clean)
+                .map(crate::tui::actions::clean_lines)
                 .filter(|n| !n.is_empty()),
             phase: Phase::Editing,
             error: None,
@@ -239,12 +239,12 @@ mod tests {
         let mut v = info();
         assert_eq!(ToolchainsBox::from_info(&v).unwrap().note, None);
         v["runtime_note"] = json!(
-            "image builds need Docker or Podman running on this computer; it is not (start it: x)"
+            "image builds need Docker or Podman running on this computer; it is not running\nstart it:\n`x` (y)"
         );
         assert_eq!(
             ToolchainsBox::from_info(&v).unwrap().note.as_deref(),
             Some(
-                "image builds need Docker or Podman running on this computer; it is not (start it: x)"
+                "image builds need Docker or Podman running on this computer; it is not running\nstart it:\n`x` (y)"
             )
         );
     }

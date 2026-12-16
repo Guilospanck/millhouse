@@ -4,6 +4,7 @@
 // delete (the box opens by itself, so a key meant for the board can land here): the
 // sandbox's name is typed and enter sends it; escape goes back to the answers.
 import { clean } from './project-actions'
+import { cleanLines, oneLine } from './rich'
 import type { ImageConfirmed, ImagePreview, ImageWork, ProjectEntry, Ticket } from './types'
 
 /** The `kind` of a ticket block for a toolchain that needs a new image. */
@@ -108,7 +109,7 @@ export function workLine(w: ImageWork): string | null {
     default:
       return null
   }
-  if (typeof w.error === 'string') return `stopped while ${what}: ${clean(w.error)}`
+  if (typeof w.error === 'string') return `stopped while ${what}: ${cleanLines(w.error)}`
   return w.running ? `${what}…` : what
 }
 
@@ -147,8 +148,10 @@ export function projectLine(p: ProjectEntry, waits: boolean): { warn: boolean; t
   if (w) {
     const line = workLine(w)
     if (line === null) return null
-    if (w.running) return { warn: false, text: `🧰 ${line}` }
-    if (typeof w.error === 'string') return { warn: true, text: `⚠ image ${line}` }
+    // one row: a runtime hint is short here, the whole of it shows in the image box
+    const short = oneLine(line)
+    if (w.running) return { warn: false, text: `🧰 ${short}` }
+    if (typeof w.error === 'string') return { warn: true, text: `⚠ image ${short}` }
   }
   const needs = (p.toolchains ?? []).some((t) => t.state === 'needs_image')
   return needs || waits ? { warn: true, text: '⚠ needs an image' } : null

@@ -114,7 +114,10 @@ pub fn work_line(w: &Value) -> Option<String> {
         _ => return None,
     };
     if let Some(e) = w.get("error").and_then(Value::as_str) {
-        return Some(format!("stopped while {what}: {}", clean(e)));
+        return Some(format!(
+            "stopped while {what}: {}",
+            crate::tui::actions::clean_lines(e)
+        ));
     }
     if w.get("running").and_then(Value::as_bool) == Some(true) {
         Some(format!("{what}…"))
@@ -171,6 +174,8 @@ pub fn sent_lines(v: &Value) -> Vec<String> {
 pub fn project_line(entry: &Value, waits: bool) -> Option<(bool, String)> {
     if let Some(w) = entry.get("image_work").filter(|w| !w.is_null()) {
         let line = work_line(w)?;
+        // one row: a runtime hint is short here, the whole of it shows in the image box
+        let line = crate::tui::rich::one_line(&line);
         if w.get("running").and_then(Value::as_bool) == Some(true) {
             return Some((false, format!("🧰 {line}")));
         }

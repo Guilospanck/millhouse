@@ -116,7 +116,7 @@ describe('the runtime note', () => {
   it('shows the server\'s advice and nothing when there is none', () => {
     const base = toolchainsBox(info())
     expect(base?.note).toBeNull()
-    const note = 'image builds need Docker or Podman running on this computer; it is not (start it: sudo systemctl enable --now docker, or for Podman systemctl --user enable --now podman.socket)'
+    const note = 'image builds need Docker or Podman running on this computer; it is not running\nstart it:\n`sudo systemctl enable --now docker` (Docker)\n`systemctl --user enable --now podman.socket` (Podman)'
     expect(toolchainsBox({ ...info(), runtime_note: note })?.note).toBe(note)
   })
 })

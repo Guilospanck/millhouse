@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import Pane from './Pane.svelte'
+  import Rich from './Rich.svelte'
   import { dialogFocus } from './dialog-focus'
   import { TOOLCHAINS_HINT, rowText, toggle, toolchainsKey } from './toolchains'
   import type { Out, ToolchainsBox } from './toolchains'
@@ -71,8 +72,8 @@
           context image: {box.contextImage}{box.image ? ` (hidden by the project's: ${box.image})` : ''}
         </p>
       {/if}
-      {#if box.note}<p class="note">{box.note}</p>{/if}
-      {#if box.error}<p class="err" role="alert">{box.error}</p>{/if}
+      {#if box.note}<p class="note"><Rich text={box.note} /></p>{/if}
+      {#if box.error}<p class="err" role="alert"><Rich text={box.error} /></p>{/if}
       {#if box.phase.kind === 'saved'}
         <p>saved:</p>
         {#each box.phase.lines as line, i (i)}<p class="line">- {line}</p>{/each}

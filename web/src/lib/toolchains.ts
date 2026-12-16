@@ -1,6 +1,7 @@
 // The toolchains box's rules (`T` on a project). Mirrors src/tui/toolchains_box.rs: the same
 // rows, keys, state words and what a saved change says.
 import { clean } from './project-actions'
+import { cleanLines } from './rich'
 import type { ToolchainState, ToolchainsInfo } from './types'
 
 export type Phase = { kind: 'editing' } | { kind: 'saving' } | { kind: 'saved'; lines: string[] }
@@ -67,7 +68,7 @@ export function toolchainsBox(v: ToolchainsInfo): ToolchainsBox | null {
     cursor: 0,
     image: v.image ? clean(v.image) : null,
     contextImage: v.context_image ? clean(v.context_image) : null,
-    note: v.runtime_note ? clean(v.runtime_note) : null,
+    note: v.runtime_note ? cleanLines(v.runtime_note) : null,
     phase: { kind: 'editing' },
     error: null,
   }

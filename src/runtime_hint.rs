@@ -122,42 +122,44 @@ impl Installed {
 }
 
 /// The ways to start `rt` (None: either) that this computer has, best first.
-fn ways(rt: Option<Runtime>, os: &str, i: &Installed) -> Vec<&'static str> {
+fn ways(rt: Option<Runtime>, os: &str, i: &Installed) -> Vec<(&'static str, &'static str)> {
     let docker = rt != Some(Runtime::Podman);
     let podman = rt != Some(Runtime::Docker);
     let mut v = vec![];
     if os == "macos" {
         if docker && i.colima {
-            v.push("Colima: colima start");
+            v.push(("colima start", "Colima"));
         }
         if docker && i.docker_desktop {
-            v.push("Docker Desktop: open -a Docker");
+            v.push(("open -a Docker", "Docker Desktop"));
         }
         if docker && i.orbstack {
-            v.push("OrbStack: open -a OrbStack");
+            v.push(("open -a OrbStack", "OrbStack"));
         }
         if docker && i.rancher_desktop {
-            v.push("Rancher Desktop: open -a \"Rancher Desktop\"");
+            v.push(("open -a \"Rancher Desktop\"", "Rancher Desktop"));
         }
         if podman && i.podman {
-            v.push("Podman: podman machine start");
+            v.push(("podman machine start", "Podman"));
         }
     } else {
         if docker && i.docker_service {
-            v.push("Docker: sudo systemctl enable --now docker");
+            v.push(("sudo systemctl enable --now docker", "Docker"));
         }
         if docker && i.docker_rootless {
-            v.push("rootless Docker: systemctl --user enable --now docker");
+            v.push(("systemctl --user enable --now docker", "rootless Docker"));
         }
         if podman && i.podman {
-            v.push("Podman: systemctl --user enable --now podman.socket");
+            v.push(("systemctl --user enable --now podman.socket", "Podman"));
         }
     }
     v
 }
 
 /// How to start `rt` (None: whichever) here, naming only what `i` found; with nothing
-/// found, that one must be installed first.
+/// found, that one must be installed first. The text is made to be shown as lines: a
+/// `start it:` line, then a line per way, a command between backticks and what it starts in
+/// parentheses; every renderer (terminal app and web page) shows the commands highlighted.
 pub fn start_with(rt: Option<Runtime>, os: &str, i: &Installed) -> String {
     let v = ways(rt, os, i);
     if v.is_empty() {
@@ -168,7 +170,7 @@ pub fn start_with(rt: Option<Runtime>, os: &str, i: &Installed) -> String {
         };
         return if os == "macos" {
             format!(
-                "no {what} found on this computer: install one (e.g. brew install colima docker), then start it"
+                "no {what} found on this computer: install one (e.g. `brew install colima docker`), then start it"
             )
         } else {
             format!(
@@ -176,7 +178,11 @@ pub fn start_with(rt: Option<Runtime>, os: &str, i: &Installed) -> String {
             )
         };
     }
-    format!("start it with {}", v.join(", or "))
+    let mut out = String::from("start it:");
+    for (cmd, label) in v {
+        out.push_str(&format!("\n`{cmd}` ({label})"));
+    }
+    out
 }
 
 /// How to start `rt` on this computer.
@@ -192,7 +198,7 @@ pub fn generic_start(os: &str) -> String {
 /// `text` with the start hint after it when it is a runtime-not-running error; else as it was.
 pub fn annotate(text: String, os: &str) -> String {
     match runtime_down(&text) {
-        Some(rt) => format!("{text} ({})", start_hint(rt, os)),
+        Some(rt) => format!("{text}\n{}", start_hint(rt, os)),
         None => text,
     }
 }
@@ -254,7 +260,7 @@ pub fn info_line(s: &RuntimeState) -> String {
 /// The advice the toolchains box shows when a toolchain needs an image and no runtime answers.
 pub fn image_note(os: &str) -> String {
     format!(
-        "image builds need Docker or Podman running on this computer; it is not ({})",
+        "image builds need Docker or Podman running on this computer; it is not running\n{}",
         generic_start(os)
     )
 }
@@ -413,12 +419,12 @@ mod tests {
         let colima = found("macos", &["/opt/homebrew/bin/colima"]);
         assert_eq!(
             start_with(Some(Runtime::Docker), "macos", &colima),
-            "start it with Colima: colima start"
+            "start it:\n`colima start` (Colima)"
         );
         let desktop = found("macos", &["/Applications/Docker.app"]);
         assert_eq!(
             start_with(Some(Runtime::Docker), "macos", &desktop),
-            "start it with Docker Desktop: open -a Docker"
+            "start it:\n`open -a Docker` (Docker Desktop)"
         );
         let both = found(
             "macos",
@@ -426,7 +432,7 @@ mod tests {
         );
         assert_eq!(
             start_with(Some(Runtime::Docker), "macos", &both),
-            "start it with Colima: colima start, or Docker Desktop: open -a Docker"
+            "start it:\n`colima start` (Colima)\n`open -a Docker` (Docker Desktop)"
         );
         // A Podman error never suggests Docker's ways, and the other way round.
         let all = found(
@@ -435,7 +441,7 @@ mod tests {
         );
         assert_eq!(
             start_with(Some(Runtime::Podman), "macos", &all),
-            "start it with Podman: podman machine start"
+            "start it:\n`podman machine start` (Podman)"
         );
         let linux = found(
             "linux",
@@ -443,11 +449,11 @@ mod tests {
         );
         assert_eq!(
             start_with(Some(Runtime::Docker), "linux", &linux),
-            "start it with Docker: sudo systemctl enable --now docker"
+            "start it:\n`sudo systemctl enable --now docker` (Docker)"
         );
         assert_eq!(
             start_with(None, "linux", &linux),
-            "start it with Docker: sudo systemctl enable --now docker, or Podman: systemctl --user enable --now podman.socket"
+            "start it:\n`sudo systemctl enable --now docker` (Docker)\n`systemctl --user enable --now podman.socket` (Podman)"
         );
         assert!(
             start_with(Some(Runtime::Docker), "linux", &Installed::default())
@@ -496,9 +502,9 @@ mod tests {
             "not running (image builds need it; VM sandboxes do not)"
         );
         assert!(image_note("linux").starts_with(
-            "image builds need Docker or Podman running on this computer; it is not ("
+            "image builds need Docker or Podman running on this computer; it is not running\n"
         ));
-        assert!(image_note("linux").ends_with(&format!("{})", generic_start("linux"))));
+        assert!(image_note("linux").ends_with(&format!("\n{}", generic_start("linux"))));
     }
 
     #[tokio::test]

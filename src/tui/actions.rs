@@ -1229,6 +1229,16 @@ fn finish_remove(app: &mut App, ui: &mut Ui, name: &str, now: Instant) {
 }
 
 /// Text from a computer, safe to show: no control characters, no edge spaces.
+/// `clean`, but a text of several lines keeps its line breaks (a hint is shown as lines).
+pub fn clean_lines(s: &str) -> String {
+    s.lines()
+        .map(clean)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
 pub fn clean(s: &str) -> String {
     s.chars()
         .filter(|c| !c.is_control())

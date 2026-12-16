@@ -14,6 +14,7 @@ use crate::tui::forms::{
 use crate::tui::image_box::{ImageBox, Phase as ImagePhase};
 use crate::tui::input::{keys, newline_key};
 use crate::tui::remove_box::{RemoveBox, RemoveState};
+use crate::tui::rich::reflow_all;
 use crate::tui::state::App;
 use crate::tui::theme;
 use crate::tui::token_box::{TokenBox, TokenState};
@@ -537,9 +538,7 @@ fn claude_token_lines(b: &ClaudeTokenBox, app: &App, w: usize) -> Vec<Line<'stat
 fn image_lines(b: &ImageBox, w: usize, room: usize) -> Vec<Line<'static>> {
     let mut foot: Vec<Line<'static>> = Vec::new();
     if let Some(e) = &b.error {
-        for l in wrap_hard(e, w, "") {
-            foot.push(Line::styled(l, theme::fg(theme::FAILED)));
-        }
+        foot.extend(rows(e, w, "", theme::fg(theme::FAILED)));
     }
     match &b.phase {
         ImagePhase::Choosing => foot.push(keys_line(&b.hint())),
@@ -550,9 +549,7 @@ fn image_lines(b: &ImageBox, w: usize, room: usize) -> Vec<Line<'static>> {
                 } else {
                     theme::fg(theme::FAILED)
                 };
-                for row in wrap_hard(&l, w, "  ") {
-                    foot.push(Line::styled(row, style));
-                }
+                foot.extend(rows(&l, w, "  ", style));
             }
             foot.push(keys_line(&b.hint()));
         }
@@ -577,9 +574,7 @@ fn image_lines(b: &ImageBox, w: usize, room: usize) -> Vec<Line<'static>> {
         } else {
             theme::bold(theme::BRIGHT)
         };
-        for row in wrap_hard(&l, w, "    ") {
-            body.push(Line::styled(row, style));
-        }
+        body.extend(rows(&l, w, "    ", style));
     }
     let room = room.saturating_sub(foot.len()).max(1);
     let top = b.scroll.min(body.len().saturating_sub(room));
@@ -623,14 +618,10 @@ fn toolchains_lines(b: &ToolchainsBox, w: usize) -> Vec<Line<'static>> {
         ));
     }
     if let Some(n) = &b.note {
-        for l in wrap_hard(n, w, "") {
-            v.push(Line::styled(l, theme::fg(theme::NEEDS_YOU)));
-        }
+        v.extend(rows(n, w, "", theme::fg(theme::NEEDS_YOU)));
     }
     if let Some(e) = &b.error {
-        for l in wrap_hard(e, w, "") {
-            v.push(Line::styled(l, theme::fg(theme::FAILED)));
-        }
+        v.extend(rows(e, w, "", theme::fg(theme::FAILED)));
     }
     match &b.phase {
         ToolchainsPhase::Editing => v.push(keys_line(toolchains_box::HINT)),
@@ -784,80 +775,17 @@ fn ticket_lines(t: &TicketForm) -> Vec<Line<'static>> {
     v
 }
 
-/// Every line of `lines` fitted to `w` columns (see `reflow`).
-fn reflow_all(lines: Vec<Line<'static>>, w: usize) -> Vec<Line<'static>> {
-    lines.into_iter().flat_map(|l| reflow(l, w)).collect()
-}
-
-/// `line` broken into rows of at most `w` columns at spaces, keeping each piece's style; a
-/// word wider than a row is cut into pieces, so no character is lost. Later rows start with
-/// the indent the line begins with. A line that fits is returned as it is.
-fn reflow(line: Line<'static>, w: usize) -> Vec<Line<'static>> {
-    let w = w.max(1);
-    let width: usize = line.spans.iter().map(|s| s.content.chars().count()).sum();
-    if width <= w {
-        return vec![line];
+/// `text` in rows of at most `w` columns in `style`: a text with line breaks or commands in
+/// backticks (a hint) through `rich`, any other wrapped at spaces with `indent` under the first row.
+fn rows(text: &str, w: usize, indent: &str, style: ratatui::style::Style) -> Vec<Line<'static>> {
+    if text.contains('`') || text.contains('\n') {
+        crate::tui::rich::lines(text, w, style)
+    } else {
+        wrap_hard(text, w, indent)
+            .into_iter()
+            .map(|l| Line::styled(l, style))
+            .collect()
     }
-    let first: String = line
-        .spans
-        .iter()
-        .flat_map(|s| s.content.chars())
-        .take_while(|c| *c == ' ')
-        .collect();
-    let indent = first.chars().count().min(w / 2);
-    // pieces of one style: a run of spaces or a run of other characters
-    let mut toks: Vec<(String, ratatui::style::Style)> = vec![];
-    for sp in &line.spans {
-        let mut cur = String::new();
-        let mut ws = None;
-        for c in sp.content.chars() {
-            let is = c == ' ';
-            if ws.is_some_and(|x| x != is) {
-                toks.push((std::mem::take(&mut cur), sp.style));
-            }
-            ws = Some(is);
-            cur.push(c);
-        }
-        if !cur.is_empty() {
-            toks.push((cur, sp.style));
-        }
-    }
-    let mut rows: Vec<Vec<Span<'static>>> = vec![vec![]];
-    let mut used = 0usize;
-    let pad = " ".repeat(indent);
-    for (text, style) in toks {
-        let mut text = text;
-        let n = text.chars().count();
-        let space = text.starts_with(' ');
-        if used + n <= w {
-            used += n;
-            rows.last_mut().unwrap().push(Span::styled(text, style));
-            continue;
-        }
-        if space {
-            // spaces at the end of a row are dropped
-            continue;
-        }
-        if used > indent && n <= w - indent.min(w - 1) {
-            rows.push(vec![Span::raw(pad.clone())]);
-            used = indent;
-        }
-        // a word wider than the room is cut into pieces
-        loop {
-            let room = w.saturating_sub(used).max(1);
-            if text.chars().count() <= room {
-                used += text.chars().count();
-                rows.last_mut().unwrap().push(Span::styled(text, style));
-                break;
-            }
-            let head: String = text.chars().take(room).collect();
-            text = text.chars().skip(room).collect();
-            rows.last_mut().unwrap().push(Span::styled(head, style));
-            rows.push(vec![Span::raw(pad.clone())]);
-            used = indent;
-        }
-    }
-    rows.into_iter().map(Line::from).collect()
 }
 
 /// Grey help text wrapped to the box's width, never cut.
@@ -1267,6 +1195,7 @@ fn jump_more(app: &App, j: &JumpBox) -> (bool, bool) {
 mod tests {
     use super::*;
     use crate::tui::actions::{AnswerBox, Overlay};
+    use crate::tui::rich::reflow;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
@@ -1317,6 +1246,22 @@ mod tests {
         for last in ["endword", "cancels"] {
             assert!(s.contains(last), "{last}: {s}");
         }
+    }
+
+    #[test]
+    fn a_runtime_hint_shows_on_its_own_lines_and_keeps_its_last_word_at_60_columns() {
+        let v = serde_json::json!({
+            "project": "bob",
+            "toolchains": [],
+            "catalog": [{"id": "rust", "label": "Rust", "install": "image"}],
+            "runtime_note": "image builds need Docker or Podman running on this computer; it is not running\nstart it:\n`colima start` (Colima)\n`sudo systemctl enable --now docker` (Docker)",
+        });
+        let b = ToolchainsBox::from_info(&v).unwrap();
+        let s = screen(&Overlay::Toolchains(b), 60, 30);
+        assert!(s.contains("start it:"), "{s}");
+        assert!(s.contains("colima start (Colima)"), "{s}");
+        assert!(s.contains("(Docker)") && s.contains("not running"), "{s}");
+        assert!(!s.contains('`'), "{s}");
     }
 
     #[test]

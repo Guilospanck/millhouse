@@ -271,20 +271,23 @@ fn blocked_box(kind: Option<&str>, reason: &str, w: usize) -> Vec<Row> {
         ),
         red,
     ))];
-    let side = |l: String, style| {
-        let pad = inner.saturating_sub(l.chars().count());
-        Row::new(Line::from(vec![
-            Span::styled("│ ", red),
-            Span::styled(l, style),
-            Span::styled(format!("{} │", " ".repeat(pad)), red),
-        ]))
+    let side = |l: Line<'static>| {
+        let used: usize = l.spans.iter().map(|s| s.content.chars().count()).sum();
+        let mut spans = vec![Span::styled("│ ", red)];
+        spans.extend(l.spans);
+        spans.push(Span::styled(
+            format!("{} │", " ".repeat(inner.saturating_sub(used))),
+            red,
+        ));
+        Row::new(Line::from(spans))
     };
-    for l in reason.lines().flat_map(|l| wrap(l, inner)) {
-        rows.push(side(l, theme::text()));
+    // the reason may carry a hint: its commands show bright
+    for l in crate::tui::rich::lines(reason, inner, theme::text()) {
+        rows.push(side(l));
     }
-    rows.push(side(String::new(), theme::text()));
+    rows.push(side(Line::raw("")));
     for l in wrap(blocked_hint(kind, reason), inner) {
-        rows.push(side(l, theme::faint()));
+        rows.push(side(Line::styled(l, theme::faint())));
     }
     rows.push(Row::new(Line::styled(
         format!("╰{}╯", "─".repeat(w - 2)),

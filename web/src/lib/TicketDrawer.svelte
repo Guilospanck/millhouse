@@ -3,6 +3,7 @@
   const PRIORITIES = ['urgent', 'high', 'normal', 'low'] as const
   import { untrack } from 'svelte'
   import Live from './Live.svelte'
+  import { oneLine } from './rich'
   import Ask from './Ask.svelte'
   import Plan from './Plan.svelte'
   import Pane from './Pane.svelte'
@@ -548,7 +549,7 @@
         <li title={`${fullAt(h.at)} ${h.actor}: ${h.text}`}>
           <span class="f">{hhmm(h.at) ?? ''}</span>
           <span class="bright">{h.actor}</span>
-          <span class="f text">{h.text}</span>
+          <span class="f text">{oneLine(h.text)}</span>
         </li>
       {/each}
     </ol>
