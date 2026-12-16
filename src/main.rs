@@ -1021,27 +1021,47 @@ fn ask_template(
     input: &mut dyn std::io::BufRead,
     out: &mut dyn Write,
 ) -> std::io::Result<String> {
-    writeln!(out, "this computer's config has no [contexts.{name}]; it needs a clone URL.")?;
-    write!(out, "repo_url_template, {{project}} is the project name [{default}]: ")?;
+    writeln!(
+        out,
+        "this computer's config has no [contexts.{name}]; it needs a clone URL."
+    )?;
+    write!(
+        out,
+        "repo_url_template, {{project}} is the project name [{default}]: "
+    )?;
     out.flush()?;
     let mut line = String::new();
     input.read_line(&mut line)?;
     let line = line.trim();
-    Ok(if line.is_empty() { default.to_string() } else { line.to_string() })
+    Ok(if line.is_empty() {
+        default.to_string()
+    } else {
+        line.to_string()
+    })
 }
 
 /// Makes sure this computer has context `name`: asks for its URL in a terminal and writes it;
 /// without a terminal fails with the command to run.
 async fn ensure_context(name: &str) -> std::io::Result<()> {
     let v = call_server("GET", "/api/contexts", None, ANSWER_WAIT).await?;
-    if v["contexts"].as_array().is_some_and(|c| c.iter().any(|n| n == name)) {
+    if v["contexts"]
+        .as_array()
+        .is_some_and(|c| c.iter().any(|n| n == name))
+    {
         return Ok(());
     }
-    let default = v["default_template"].as_str().unwrap_or("https://github.com/<owner>/{project}.git");
+    let default = v["default_template"]
+        .as_str()
+        .unwrap_or("https://github.com/<owner>/{project}.git");
     if !std::io::stdin().is_terminal() {
         return Err(std::io::Error::other(context_command_text(name, default)));
     }
-    let t = ask_template(name, default, &mut std::io::stdin().lock(), &mut std::io::stdout())?;
+    let t = ask_template(
+        name,
+        default,
+        &mut std::io::stdin().lock(),
+        &mut std::io::stdout(),
+    )?;
     call_server(
         "POST",
         "/api/contexts",
@@ -1464,6 +1484,9 @@ async fn serve(tickets_dir: Option<PathBuf>, detached: bool) -> std::io::Result<
             }),
         });
     }
+    let projects = projects.with_runtime_probe(millhouse::runtime_hint::RuntimeProbe::osh(
+        cfg.osh.program.clone(),
+    ));
     // The runner reads the contexts the projects add to while the server runs.
     let live_contexts = projects.live_contexts();
     let shutdown = tokio_util::sync::CancellationToken::new();
@@ -1700,13 +1723,24 @@ mod tests {
     fn the_context_prompt_takes_the_default_or_what_was_typed() {
         let d = "https://github.com/octo/{project}.git";
         let mut out = Vec::new();
-        assert_eq!(ask_template("work", d, &mut &b"\n"[..], &mut out).unwrap(), d);
+        assert_eq!(
+            ask_template("work", d, &mut &b"\n"[..], &mut out).unwrap(),
+            d
+        );
         let text = String::from_utf8(out).unwrap();
-        assert!(text.contains("no [contexts.work]") && text.contains(&format!("[{d}]: ")), "{text}");
+        assert!(
+            text.contains("no [contexts.work]") && text.contains(&format!("[{d}]: ")),
+            "{text}"
+        );
         let typed = "git@github.com:acme/{project}.git";
         assert_eq!(
-            ask_template("work", d, &mut format!("  {typed} \n").as_bytes(), &mut Vec::new())
-                .unwrap(),
+            ask_template(
+                "work",
+                d,
+                &mut format!("  {typed} \n").as_bytes(),
+                &mut Vec::new()
+            )
+            .unwrap(),
             typed
         );
     }
@@ -1718,10 +1752,25 @@ mod tests {
             "this computer's config has no [contexts.work]; add it with: millhouse context add work --repo-url-template 'https://github.com/octo/{project}.git'"
         );
         let c = Cli::try_parse_from([
-            "millhouse", "context", "add", "work", "--repo-url-template", "https://x/{project}",
+            "millhouse",
+            "context",
+            "add",
+            "work",
+            "--repo-url-template",
+            "https://x/{project}",
         ]);
         assert!(c.is_ok());
-        assert!(Cli::try_parse_from(["millhouse", "context", "add", "home", "--repo-url-template", "x"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "millhouse",
+                "context",
+                "add",
+                "home",
+                "--repo-url-template",
+                "x"
+            ])
+            .is_err()
+        );
     }
 
     use super::*;

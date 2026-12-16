@@ -492,12 +492,20 @@ impl<T: OshTransport> Runner<T> {
 
     /// The contexts now: the config's, or the shared set once [`Runner::set_contexts`] gave one.
     fn contexts(&self) -> crate::config::LiveContexts {
-        self.inner.contexts.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.inner
+            .contexts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Reads the contexts from `live`, which the server adds to while it runs.
     pub fn set_contexts(&self, live: crate::config::LiveContexts) {
-        *self.inner.contexts.lock().unwrap_or_else(|e| e.into_inner()) = live;
+        *self
+            .inner
+            .contexts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = live;
     }
 }
 
@@ -1537,7 +1545,8 @@ impl<T: OshTransport> Runner<T> {
 
     /// `text` (an error that may reach a client) with the runner's local folders named
     /// relative to their root: the shares folder as `shares`, the home's files by their
-    /// name, `$HOME` as `~`, any other absolute path by its file name.
+    /// name, `$HOME` as `~`, any other absolute path by its file name. An error that says the
+    /// container runtime is not running gets how to start it (osh's own words stay).
     fn scrub_paths(&self, text: &str) -> String {
         let mut roots: Vec<(String, &str)> = Vec::new();
         if let Some(s) = self.inner.shares_dir.as_deref().and_then(Path::to_str) {
@@ -1553,7 +1562,10 @@ impl<T: OshTransport> Runner<T> {
             roots.push((format!("{h}/"), ""));
             roots.push((h.to_string(), "."));
         }
-        crate::scrub::scrub_paths(text, &roots)
+        crate::runtime_hint::annotate(
+            crate::scrub::scrub_paths(text, &roots),
+            std::env::consts::OS,
+        )
     }
 
     /// Delete project `project`'s sandbox `sandbox` (osh's `sandbox_delete`; one already
@@ -7850,6 +7862,7 @@ fn judge_report(
 /// holds the token); the caller keeps serving without a runner. Once `shutdown` is
 /// cancelled, no further ticket is claimed. `status` is set to
 /// running here and to stopped, with a reason, if the loop ever ends.
+#[allow(clippy::too_many_arguments)]
 pub async fn start(
     store: Store,
     cfg: &Config,

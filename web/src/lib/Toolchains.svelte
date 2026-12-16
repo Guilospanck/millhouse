@@ -71,6 +71,7 @@
           context image: {box.contextImage}{box.image ? ` (hidden by the project's: ${box.image})` : ''}
         </p>
       {/if}
+      {#if box.note}<p class="note">{box.note}</p>{/if}
       {#if box.error}<p class="err" role="alert">{box.error}</p>{/if}
       {#if box.phase.kind === 'saved'}
         <p>saved:</p>
@@ -101,6 +102,10 @@
 </div>
 
 <style>
+  .note {
+    color: var(--needs);
+    margin: 0;
+  }
   .row {
     padding: 2px 6px;
     white-space: pre-wrap;

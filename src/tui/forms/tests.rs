@@ -684,10 +684,9 @@ fn project_form_asks_for_a_url_only_for_a_context_the_config_lacks() {
     f.key(code(KeyCode::Left)); // back to personal
     f.key(code(KeyCode::Tab));
     assert_eq!(f.focus, ProjectField::Description);
-    assert!(
-        template_help("work", "/h/config.toml")
-            .contains("work is not in this computer's config: saving adds [contexts.work] to /h/config.toml")
-    );
+    assert!(template_help("work", "/h/config.toml").contains(
+        "work is not in this computer's config: saving adds [contexts.work] to /h/config.toml"
+    ));
 }
 
 #[test]

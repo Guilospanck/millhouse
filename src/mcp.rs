@@ -6,7 +6,7 @@ use crate::mcp_calls::McpCalls;
 use crate::projects::{ExistingProject, NewProject, ProjectError, Projects};
 use crate::runner_state::RunnerStatus;
 use crate::store::{Filter, NewTicket, Store, StoreError, TicketEntry, TicketPatch};
-use crate::ticket::{Priority, Status};
+use crate::ticket::{Context, Priority, Status};
 use base64::Engine;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock};
@@ -327,6 +327,45 @@ fn store_fail(e: StoreError) -> CallToolResult {
         }
         e => fail(e.to_string()),
     }
+}
+
+/// The context of a new project for an agent: a missing one is added when the agent gives
+/// `repo_url_template` (it only ever adds; an existing context is never changed, and the
+/// answer says the argument was ignored); without it the agent is told to ask its user.
+async fn context_for_agent(
+    s: &Projects,
+    c: Context,
+    template: Option<&str>,
+    tool: &str,
+) -> Result<Option<String>, CallToolResult> {
+    let key = match c {
+        Context::Personal => "personal",
+        Context::Work => "work",
+    };
+    match (s.has_context(c), template) {
+        (true, None) => Ok(None),
+        (true, Some(_)) => Ok(Some(format!(
+            "repo_url_template was ignored: this computer already has [contexts.{key}], and it is never changed from here"
+        ))),
+        (false, None) => Err(fail(s.missing_context_for_agent(c, tool).await)),
+        (false, Some(t)) => s
+            .add_context(key, t)
+            .map(|_| Some(format!("added [contexts.{key}] to this computer's config")))
+            .map_err(project_fail),
+    }
+}
+
+/// `v` as JSON, with `note` in it when there is one.
+fn ok_json_noted<T: Serialize>(v: &T, note: Option<String>) -> CallToolResult {
+    let mut j = serde_json::to_value(v).unwrap_or_default();
+    if let (Some(n), Some(o)) = (note, j.as_object_mut()) {
+        let joined = match o.get("note").and_then(|x| x.as_str()) {
+            Some(old) => format!("{old}; {n}"),
+            None => n,
+        };
+        o.insert("note".into(), serde_json::Value::String(joined));
+    }
+    ok_json(&j)
 }
 
 fn project_fail(e: ProjectError) -> CallToolResult {
@@ -742,15 +781,28 @@ impl TicketTools {
     }
 
     #[tool(
-        description = "Create a project: creates a GitHub repository with the owner's `gh`, registers the project and queues a setup ticket. Optional toolchains (go, zig, node, python, rust, c) say what the project needs. Returns the project, repo_url, the setup ticket_id and the clone_command."
+        description = "Create a project: creates a GitHub repository with the owner's `gh`, registers the project and queues a setup ticket. Optional toolchains (go, zig, node, python, rust, c) say what the project needs. If this computer has no config for the context, the answer says to ask the user for the repository URL pattern; then call again with repo_url_template (ask the user; never guess; it only adds a missing context and is ignored when the context exists). Returns the project, repo_url, the setup ticket_id and the clone_command."
     )]
     async fn create_project(&self, Parameters(p): Parameters<NewProject>) -> CallToolResult {
         let fut = async {
             match self.projects() {
-                Ok(s) => match s.create(p, ACTOR).await {
-                    Ok(c) => ok_json(&c),
-                    Err(e) => project_fail(e),
-                },
+                Ok(s) => {
+                    let note = match context_for_agent(
+                        s,
+                        p.context,
+                        p.repo_url_template.as_deref(),
+                        "create_project",
+                    )
+                    .await
+                    {
+                        Ok(n) => n,
+                        Err(r) => return r,
+                    };
+                    match s.create(p, ACTOR).await {
+                        Ok(c) => ok_json_noted(&c, note),
+                        Err(e) => project_fail(e),
+                    }
+                }
                 Err(e) => e,
             }
         };
@@ -758,15 +810,28 @@ impl TicketTools {
     }
 
     #[tool(
-        description = "Register a project whose repository already exists (checked with `gh` when it is on GitHub). Toolchains are detected from the repository's files unless the optional toolchains list (go, zig, node, python, rust, c) is given. Returns the project and an optional note."
+        description = "Register a project whose repository already exists (checked with `gh` when it is on GitHub). Toolchains are detected from the repository's files unless the optional toolchains list (go, zig, node, python, rust, c) is given. If this computer has no config for the context, the answer says to ask the user for the repository URL pattern; then call again with repo_url_template (ask the user; never guess; it only adds a missing context and is ignored when the context exists). Returns the project and an optional note."
     )]
     async fn add_project(&self, Parameters(p): Parameters<ExistingProject>) -> CallToolResult {
         let fut = async {
             match self.projects() {
-                Ok(s) => match s.add(p).await {
-                    Ok(a) => ok_json(&a),
-                    Err(e) => project_fail(e),
-                },
+                Ok(s) => {
+                    let note = match context_for_agent(
+                        s,
+                        p.context,
+                        p.repo_url_template.as_deref(),
+                        "add_project",
+                    )
+                    .await
+                    {
+                        Ok(n) => n,
+                        Err(r) => return r,
+                    };
+                    match s.add(p).await {
+                        Ok(a) => ok_json_noted(&a, note),
+                        Err(e) => project_fail(e),
+                    }
+                }
                 Err(e) => e,
             }
         };

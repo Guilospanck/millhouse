@@ -285,6 +285,8 @@ export interface ToolchainsInfo {
   catalog: CatalogRow[]
   image?: string
   context_image?: string
+  /** Advice: image builds need Docker or Podman and none answers. */
+  runtime_note?: string
 }
 
 /** `PUT /api/projects/{name}/toolchains`: what the change does and when. */

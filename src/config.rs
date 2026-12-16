@@ -173,7 +173,10 @@ pub const CONTEXT_NAMES: [&str; 2] = ["personal", "work"];
 
 /// The `repo_url_template` a new context starts from, given the GitHub owner when known.
 pub fn default_template(owner: Option<&str>) -> String {
-    format!("https://github.com/{}/{{project}}.git", owner.unwrap_or("<owner>"))
+    format!(
+        "https://github.com/{}/{{project}}.git",
+        owner.unwrap_or("<owner>")
+    )
 }
 
 /// The error for a project in a context this computer's config does not have. It says
@@ -217,8 +220,14 @@ pub fn check_new_context(name: &str, template: &str) -> Result<String, String> {
     if t.matches("{project}").count() != 1 {
         return Err("repo_url_template needs {project} once, where the project name goes".into());
     }
-    if !(t.starts_with("https://") || t.starts_with("http://") || t.starts_with("ssh://") || t.starts_with("git@")) {
-        return Err("repo_url_template is a clone URL: https://..., ssh://... or git@host:...".into());
+    if !(t.starts_with("https://")
+        || t.starts_with("http://")
+        || t.starts_with("ssh://")
+        || t.starts_with("git@"))
+    {
+        return Err(
+            "repo_url_template is a clone URL: https://..., ssh://... or git@host:...".into(),
+        );
     }
     Ok(t.to_string())
 }
@@ -231,10 +240,11 @@ pub fn add_context(home: &Path, name: &str, template: &str) -> Result<ContextCon
     let path = home.join(CONFIG_FILE);
     let old = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let before: Config = toml::from_str(&old).map_err(|e| format!("{}: {e}", path.display()))?;
-    if toml::from_str::<toml::Table>(&old)
-        .ok()
-        .and_then(|t| t.get("contexts").and_then(|c| c.as_table()).map(|c| c.contains_key(name)))
-        == Some(true)
+    if toml::from_str::<toml::Table>(&old).ok().and_then(|t| {
+        t.get("contexts")
+            .and_then(|c| c.as_table())
+            .map(|c| c.contains_key(name))
+    }) == Some(true)
     {
         return Err(format!("{} already has [contexts.{name}]", path.display()));
     }
@@ -248,7 +258,11 @@ pub fn add_context(home: &Path, name: &str, template: &str) -> Result<ContextCon
             "\n[contexts.{name}]\nrepo_url_template = {}\nimage = {}\nproviders = [{}]\n",
             q(&c.repo_url_template),
             q(&c.image),
-            c.providers.iter().map(|p| q(p)).collect::<Vec<_>>().join(", ")
+            c.providers
+                .iter()
+                .map(|p| q(p))
+                .collect::<Vec<_>>()
+                .join(", ")
         )
     };
     let mut text = old.clone();
@@ -262,17 +276,23 @@ pub fn add_context(home: &Path, name: &str, template: &str) -> Result<ContextCon
         text.push_str(&table("personal", &ContextConfig::personal_default()));
     }
     text.push_str(&table(name, &ctx));
-    let mut parsed: toml::Table =
-        toml::from_str(&text).map_err(|e| format!("{}: the new table does not fit: {e}", path.display()))?;
+    let mut parsed: toml::Table = toml::from_str(&text)
+        .map_err(|e| format!("{}: the new table does not fit: {e}", path.display()))?;
     drop_token_env_var(&mut parsed);
-    let after: Config = parsed
-        .try_into()
-        .map_err(|e: toml::de::Error| format!("{}: the new table does not fit: {e}", path.display()))?;
+    let after: Config = parsed.try_into().map_err(|e: toml::de::Error| {
+        format!("{}: the new table does not fit: {e}", path.display())
+    })?;
     // Every context the file had (the implicit `personal` included) is still there as it was.
     if after.contexts.get(name) != Some(&ctx)
-        || before.contexts.iter().any(|(k, v)| after.contexts.get(k) != Some(v))
+        || before
+            .contexts
+            .iter()
+            .any(|(k, v)| after.contexts.get(k) != Some(v))
     {
-        return Err(format!("{}: the new table does not read back as given", path.display()));
+        return Err(format!(
+            "{}: the new table does not read back as given",
+            path.display()
+        ));
     }
     write_file_atomic(&path, &text).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(ctx)
@@ -281,13 +301,19 @@ pub fn add_context(home: &Path, name: &str, template: &str) -> Result<ContextCon
 /// Writes `text` to `path` through a temp file in the same folder and a rename, keeping the
 /// file's mode (owner-only for a new one).
 fn write_file_atomic(path: &Path, text: &str) -> io::Result<()> {
-    let mode = fs::metadata(path).map(|m| m.permissions().mode() & 0o777).unwrap_or(0o600);
+    let mode = fs::metadata(path)
+        .map(|m| m.permissions().mode() & 0o777)
+        .unwrap_or(0o600);
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(format!(".tmp-{}", std::process::id()));
     let tmp = PathBuf::from(tmp);
     let _ = fs::remove_file(&tmp);
     let result = (|| {
-        let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&tmp)?;
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
         fs::rename(&tmp, path)
@@ -311,13 +337,25 @@ impl LiveContexts {
         self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
     pub fn get(&self, key: &str) -> Option<ContextConfig> {
-        self.0.read().unwrap_or_else(|e| e.into_inner()).get(key).cloned()
+        self.0
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .cloned()
     }
     pub fn names(&self) -> Vec<String> {
-        self.0.read().unwrap_or_else(|e| e.into_inner()).keys().cloned().collect()
+        self.0
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect()
     }
     pub fn insert(&self, name: &str, c: ContextConfig) {
-        self.0.write().unwrap_or_else(|e| e.into_inner()).insert(name.to_string(), c);
+        self.0
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name.to_string(), c);
     }
 }
 
@@ -853,11 +891,23 @@ mod tests {
         let e = add_context(d.path(), "work", "https://github.com/a/{project}.git").unwrap_err();
         assert!(e.contains("already has [contexts.work]"), "{e}");
         for (name, t, want) in [
-            ("home", "https://github.com/a/{project}.git", "personal or work"),
+            (
+                "home",
+                "https://github.com/a/{project}.git",
+                "personal or work",
+            ),
             ("personal", "", "empty"),
             ("personal", "https://github.com/a/repo.git", "{project}"),
-            ("personal", "https://github.com/a/{project}/{project}", "{project}"),
-            ("personal", "https://github.com/<owner>/{project}.git", "<owner>"),
+            (
+                "personal",
+                "https://github.com/a/{project}/{project}",
+                "{project}",
+            ),
+            (
+                "personal",
+                "https://github.com/<owner>/{project}.git",
+                "<owner>",
+            ),
             ("personal", "ftp://x/{project}", "clone URL"),
             ("personal", "https://x/{project}\n[osh]", "control"),
         ] {

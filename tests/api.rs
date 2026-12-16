@@ -3021,10 +3021,17 @@ repo_url_template = "https://github.com/acme/{project}.git"
             home.join("config.toml").display().to_string()
         );
         let new = serde_json::json!({"name":"foo","context":"work"});
-        let (s, v) = send_json(&a.app, json_req("POST", "/api/projects/existing", new.clone())).await;
+        let (s, v) = send_json(
+            &a.app,
+            json_req("POST", "/api/projects/existing", new.clone()),
+        )
+        .await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
         assert!(
-            v["error"].as_str().unwrap().contains("no [contexts.work]; it needs repo_url_template"),
+            v["error"]
+                .as_str()
+                .unwrap()
+                .contains("no [contexts.work]; it needs repo_url_template"),
             "{v}"
         );
         let bad = serde_json::json!({"name":"work","repo_url_template":"nope"});
@@ -3037,7 +3044,11 @@ repo_url_template = "https://github.com/acme/{project}.git"
         assert_eq!(s, StatusCode::CREATED);
         let (s, _) = send_json(&a.app, json_req("POST", "/api/contexts", ok)).await;
         assert_eq!(s, StatusCode::CONFLICT);
-        assert!(std::fs::read_to_string(home.join("config.toml")).unwrap().contains("[contexts.work]"));
+        assert!(
+            std::fs::read_to_string(home.join("config.toml"))
+                .unwrap()
+                .contains("[contexts.work]")
+        );
     }
 
     #[tokio::test]

@@ -20,6 +20,8 @@ export interface ToolchainsBox {
   cursor: number
   image: string | null
   contextImage: string | null
+  /** Advice from the server: image builds need Docker or Podman and none answers. */
+  note: string | null
   phase: Phase
   /** Why the last save did not go through; the edits stay. */
   error: string | null
@@ -65,6 +67,7 @@ export function toolchainsBox(v: ToolchainsInfo): ToolchainsBox | null {
     cursor: 0,
     image: v.image ? clean(v.image) : null,
     contextImage: v.context_image ? clean(v.context_image) : null,
+    note: v.runtime_note ? clean(v.runtime_note) : null,
     phase: { kind: 'editing' },
     error: null,
   }

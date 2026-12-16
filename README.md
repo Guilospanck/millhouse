@@ -154,7 +154,9 @@ A project has a context, `personal` or `work`; each computer's `config.toml` has
 repo_url_template = "https://github.com/<owner>/{project}.git"
 ```
 
-You do not have to edit the file: pick the context in the new project form (terminal app or web page), which asks for the URL (the GitHub owner is filled in from `gh` when it is signed in) and writes the table, keeping the rest of the file as it is; or run `millhouse context add work --repo-url-template https://github.com/<owner>/{project}.git`; `millhouse project new` and `project add` ask for it in a terminal. The server uses it at once, without a restart. The MCP tools `create_project` and `add_project` never write the config: for a missing context they answer an error naming `repo_url_template`.
+You do not have to edit the file: pick the context in the new project form (terminal app or web page), which asks for the URL (the GitHub owner is filled in from `gh` when it is signed in) and writes the table, keeping the rest of the file as it is; or run `millhouse context add work --repo-url-template https://github.com/<owner>/{project}.git`; `millhouse project new` and `project add` ask for it in a terminal. The server uses it at once, without a restart. The MCP tools `create_project` and `add_project` take an optional `repo_url_template`: for a missing context without it they answer an error telling the agent to ask you for the URL pattern (with a suggestion from `gh`); with it they add the missing context (validated as above) and go on. They only ever add: for a context that exists the argument is ignored, and the answer says so.
+
+An osh error that says Docker or Podman is not running (image builds use the host's runtime even when sandboxes are VMs) gets how to start it after osh's own text; the toolchains box warns when a toolchain needs an image and no runtime answers (`osh doctor` is read at most once a minute), and `millhouse info` has a `container runtime` line.
 
 ## GitHub tokens
 

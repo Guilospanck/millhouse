@@ -81,7 +81,7 @@ fn info_prints_what_is_active_and_never_a_token() {
         !text.contains(SERVER_TOKEN) && !text.contains(OSH_TOKEN),
         "{text}"
     );
-    assert!(text.contains("tickets     /tickets"), "{text}");
+    assert!(text.contains("tickets            /tickets"), "{text}");
     assert!(text.contains("not running"), "{text}");
     assert!(text.contains(&format!("127.0.0.1:{}", r.port)), "{text}");
     assert!(
@@ -89,6 +89,8 @@ fn info_prints_what_is_active_and_never_a_token() {
         "{text}"
     );
     assert!(text.contains("fails: MISSING  openshell"), "{text}");
+    // the fake doctor says nothing about a runtime
+    assert!(text.contains("container runtime  unknown"), "{text}");
     assert!(
         text.contains("on, listening on 127.0.0.1:17800, 3 clients"),
         "{text}"
@@ -140,6 +142,6 @@ fn programs_that_are_missing_or_hang_do_not_abort_info() {
     let (text, ok) = info(&r, false);
     assert!(ok, "{text}");
     assert!(began.elapsed().as_secs() < 12, "{:?}", began.elapsed());
-    assert!(text.contains("claude      not found"), "{text}");
+    assert!(text.contains("claude             not found"), "{text}");
     assert!(text.contains("no answer in 4 s"), "{text}");
 }

@@ -585,6 +585,10 @@ pub struct NewProject {
     /// Toolchain ids the project needs; none are detected (the repository is empty).
     #[serde(default)]
     pub toolchains: Option<Vec<String>>,
+    /// Only when this computer's config has no such context yet: its clone URL with
+    /// `{project}` in it. Ask the user; never guess. Ignored when the context exists.
+    #[serde(default)]
+    pub repo_url_template: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -599,6 +603,10 @@ pub struct ExistingProject {
     /// Toolchain ids the project needs; when given, detection is skipped.
     #[serde(default)]
     pub toolchains: Option<Vec<String>>,
+    /// Only when this computer's config has no such context yet: its clone URL with
+    /// `{project}` in it. Ask the user; never guess. Ignored when the context exists.
+    #[serde(default)]
+    pub repo_url_template: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -738,6 +746,8 @@ struct Inner {
     dir: PathBuf,
     store: Store,
     contexts: crate::config::LiveContexts,
+    /// Whether a container runtime answers (advice only); `None` when not wired.
+    runtime: std::sync::Mutex<Option<crate::runtime_hint::RuntimeProbe>>,
     /// Held while a context is added to the config file.
     config_lock: std::sync::Mutex<()>,
     gh: Gh,
@@ -806,6 +816,7 @@ impl Projects {
                 store,
                 contexts: crate::config::LiveContexts::new(cfg.contexts.clone()),
                 config_lock: std::sync::Mutex::new(()),
+                runtime: std::sync::Mutex::new(None),
                 gh,
                 changes,
                 lock: tokio::sync::Mutex::new(()),
@@ -825,6 +836,36 @@ impl Projects {
             .expect("with_agent_setup is called before Projects is cloned")
             .agent_setup = Some(setup);
         self
+    }
+
+    /// Lets the toolchains answer say when image builds cannot work for want of Docker or Podman.
+    pub fn with_runtime_probe(self, p: crate::runtime_hint::RuntimeProbe) -> Projects {
+        *self.inner.runtime.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
+        self
+    }
+
+    /// The advice line for `info` when one of its toolchains needs an image and no container
+    /// runtime answers; `None` otherwise (and when the check is not wired or unsure).
+    async fn runtime_note(&self, info: &ToolchainsInfo) -> Option<String> {
+        let needs_image = info
+            .toolchains
+            .iter()
+            .any(|t| toolchains::entry(&t.id).is_some_and(|e| e.needs_root()));
+        if !needs_image {
+            return None;
+        }
+        let probe = self
+            .inner
+            .runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        match probe.state().await {
+            crate::runtime_hint::RuntimeState::NotRunning => {
+                Some(crate::runtime_hint::image_note(std::env::consts::OS))
+            }
+            _ => None,
+        }
     }
 
     /// How `refresh_agent_setup_listed` learns which sandboxes exist.
@@ -1023,7 +1064,11 @@ impl Projects {
     pub async fn list(&self) -> Vec<ProjectEntry> {
         let i = self.inner.clone();
         let mut out = blocking(move || {
-            let mut out = list(&i.dir, &i.store.list(&Filter::default()), &i.contexts.snapshot());
+            let mut out = list(
+                &i.dir,
+                &i.store.list(&Filter::default()),
+                &i.contexts.snapshot(),
+            );
             let stored = github_token::read_stored(&i.home);
             let now = OffsetDateTime::now_utc();
             for e in &mut out {
@@ -1150,14 +1195,20 @@ impl Projects {
                 .collect(),
             contexts: have,
             config_path: self.config_path().display().to_string(),
-            default_template: crate::config::default_template(self.inner.gh.login().await.as_deref()),
+            default_template: crate::config::default_template(
+                self.inner.gh.login().await.as_deref(),
+            ),
         }
     }
 
     /// Writes `[contexts.<name>]` to the config (see [`crate::config::add_context`]) and
     /// makes it live: no restart.
     pub fn add_context(&self, name: &str, template: &str) -> Result<ContextConfig, ProjectError> {
-        let _g = self.inner.config_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = self
+            .inner
+            .config_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if self.inner.contexts.get(name).is_some() {
             return Err(ProjectError::Exists(format!(
                 "this computer's config has [contexts.{name}] already"
@@ -1167,6 +1218,23 @@ impl Projects {
             .map_err(ProjectError::Invalid)?;
         self.inner.contexts.insert(name, c.clone());
         Ok(c)
+    }
+
+    /// Whether this computer's config has context `c`.
+    pub fn has_context(&self, c: Context) -> bool {
+        self.inner.contexts.get(context_key(c)).is_some()
+    }
+
+    /// What the MCP tools answer when the context is missing and no `repo_url_template` came:
+    /// the agent asks its user. `tool` is the tool to call again.
+    pub async fn missing_context_for_agent(&self, c: Context, tool: &str) -> String {
+        let key = context_key(c);
+        let login = self.inner.gh.login().await;
+        let template = crate::config::default_template(login.as_deref());
+        format!(
+            "this computer has no \"{key}\" context yet. Ask the user for the repository URL pattern for {key} projects (suggest {template}; owner from gh: {}), then call {tool} again with repo_url_template set",
+            login.as_deref().unwrap_or("not known")
+        )
     }
 
     /// The contexts this computer's config has.
@@ -1282,7 +1350,12 @@ impl Projects {
         self.changed();
         let counts = counts_for(&tickets, &n.name);
         Ok(Created {
-            project: file_entry(n.name.clone(), file, counts, &self.inner.contexts.snapshot()),
+            project: file_entry(
+                n.name.clone(),
+                file,
+                counts,
+                &self.inner.contexts.snapshot(),
+            ),
             repo_url: cfg.repo_url(&n.name),
             ticket_id,
             clone_command: format!("gh repo clone {slug}"),
@@ -1417,6 +1490,9 @@ pub struct ToolchainsInfo {
     pub image: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_image: Option<String>,
+    /// Advice: image builds need Docker or Podman and none answers (see [`crate::runtime_hint`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_note: Option<String>,
 }
 
 /// What a change of a project's toolchains does and when.
@@ -1444,6 +1520,7 @@ impl Projects {
                 .contexts
                 .get(context_key(f.context))
                 .map(|c| c.image.clone()),
+            runtime_note: None,
         }
     }
 
@@ -1470,11 +1547,16 @@ impl Projects {
     pub async fn toolchains(&self, name: &str) -> Result<ToolchainsInfo, ProjectError> {
         let this = self.clone();
         let name = name.to_string();
-        blocking(move || {
-            let (spelling, f) = this.read_registered(&name)?;
-            Ok(this.project_info(&spelling, &f))
+        let mut info = blocking({
+            let this = this.clone();
+            move || {
+                let (spelling, f) = this.read_registered(&name)?;
+                Ok::<_, ProjectError>(this.project_info(&spelling, &f))
+            }
         })
-        .await?
+        .await??;
+        info.runtime_note = this.runtime_note(&info).await;
+        Ok(info)
     }
 
     /// Sets the toolchains of project `name` to `ids`. A change takes effect at the next
@@ -1488,27 +1570,36 @@ impl Projects {
         let _guard = self.inner.lock.lock().await;
         let this = self.clone();
         let name = name.to_string();
-        blocking(move || {
-            let _lock = project_file_lock();
-            let (spelling, mut f) = this.read_registered(&name)?;
-            if is_removing(&this.inner.dir, &spelling) {
-                return Err(ProjectError::Removing(being_removed(&spelling)));
+        let mut set = blocking({
+            let this = this.clone();
+            move || {
+                let _lock = project_file_lock();
+                let (spelling, mut f) = this.read_registered(&name)?;
+                if is_removing(&this.inner.dir, &spelling) {
+                    return Err(ProjectError::Removing(being_removed(&spelling)));
+                }
+                let change = toolchains::apply_ids(
+                    &mut f.toolchains,
+                    &mut f.ignored,
+                    &ids,
+                    f.image.is_some(),
+                );
+                write_project(&this.inner.dir, &spelling, &f).map_err(|e| {
+                    ProjectError::Io(format!(
+                        "the toolchains of {spelling} were not saved: {}",
+                        e.kind()
+                    ))
+                })?;
+                this.changed();
+                Ok(ToolchainsSet {
+                    info: this.project_info(&spelling, &f),
+                    change,
+                })
             }
-            let change =
-                toolchains::apply_ids(&mut f.toolchains, &mut f.ignored, &ids, f.image.is_some());
-            write_project(&this.inner.dir, &spelling, &f).map_err(|e| {
-                ProjectError::Io(format!(
-                    "the toolchains of {spelling} were not saved: {}",
-                    e.kind()
-                ))
-            })?;
-            this.changed();
-            Ok(ToolchainsSet {
-                info: this.project_info(&spelling, &f),
-                change,
-            })
         })
-        .await?
+        .await??;
+        set.info.runtime_note = this.runtime_note(&set.info).await;
+        Ok(set)
     }
 }
 

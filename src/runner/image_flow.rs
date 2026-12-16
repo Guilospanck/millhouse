@@ -230,9 +230,10 @@ impl<T: OshTransport> Runner<T> {
                 ImageFail::Invalid(e)
             }
         })?;
-        let ctx = self.contexts().get(super::context_name(file.context)).ok_or_else(|| {
-            ImageFail::Invalid(self.missing_context(file.context))
-        })?;
+        let ctx = self
+            .contexts()
+            .get(super::context_name(file.context))
+            .ok_or_else(|| ImageFail::Invalid(self.missing_context(file.context)))?;
         let sandbox = sandbox_name(file.context, &name);
         let mut names = project_names(dir).map_err(|e| {
             ImageFail::Invalid(format!("the projects folder cannot be read: {}", e.kind()))

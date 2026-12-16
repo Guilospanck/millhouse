@@ -135,6 +135,7 @@ fn new(name: &str, context: Context, description: &str) -> NewProject {
         description: description.into(),
         visibility: Visibility::default(),
         toolchains: None,
+        repo_url_template: None,
     }
 }
 
@@ -145,6 +146,7 @@ fn existing(name: &str, context: Context, repo_url: Option<&str>) -> ExistingPro
         repo_url: repo_url.map(str::to_string),
         description: None,
         toolchains: None,
+        repo_url_template: None,
     }
 }
 
@@ -1736,6 +1738,61 @@ async fn set_toolchains_edits_the_list_and_remembers_what_was_removed() {
             .find(|e| e.name == "bar")
             .unwrap();
     assert_eq!(e.toolchains.len(), 2);
+}
+
+#[tokio::test]
+async fn the_toolchains_say_when_an_image_is_needed_and_no_container_runtime_answers() {
+    use millhouse::runtime_hint::{RuntimeProbe, RuntimeState};
+    let t = setup_with(BOTH, record);
+    t.p.clone()
+        .with_runtime_probe(RuntimeProbe::fixed(RuntimeState::NotRunning));
+    t.p.add(existing("bar", Context::Personal, None))
+        .await
+        .unwrap();
+    let r = t.p.set_toolchains("bar", &["go".into()]).await.unwrap();
+    assert_eq!(r.info.runtime_note, None, "go needs no image");
+    let r =
+        t.p.set_toolchains("bar", &["go".into(), "rust".into()])
+            .await
+            .unwrap();
+    let note = r.info.runtime_note.unwrap();
+    assert!(
+        note.starts_with(
+            "image builds need Docker or Podman running on this computer; it is not (start it: "
+        ),
+        "{note}"
+    );
+    let info = t.p.toolchains("bar").await.unwrap();
+    assert_eq!(info.runtime_note.as_deref(), Some(note.as_str()));
+    let v = serde_json::to_value(&info).unwrap();
+    assert_eq!(v["runtime_note"], note);
+}
+
+#[tokio::test]
+async fn no_note_when_a_runtime_answers_or_nothing_is_known() {
+    use millhouse::runtime_hint::{RuntimeProbe, RuntimeState};
+    for state in [
+        RuntimeState::Running("docker".into()),
+        RuntimeState::Unknown,
+    ] {
+        let t = setup_with(BOTH, record);
+        t.p.clone().with_runtime_probe(RuntimeProbe::fixed(state));
+        t.p.add(existing("bar", Context::Personal, None))
+            .await
+            .unwrap();
+        let r = t.p.set_toolchains("bar", &["rust".into()]).await.unwrap();
+        assert_eq!(r.info.runtime_note, None);
+    }
+    // not wired at all
+    let t = setup_with(BOTH, record);
+    t.p.add(existing("bar", Context::Personal, None))
+        .await
+        .unwrap();
+    let r = t.p.set_toolchains("bar", &["rust".into()]).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(&r.info).unwrap().get("runtime_note"),
+        None
+    );
 }
 
 #[tokio::test]

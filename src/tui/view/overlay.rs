@@ -8,8 +8,8 @@ use crate::tui::computer_box::{
 };
 use crate::tui::editor::{Editor, Mode};
 use crate::tui::forms::{
-    COMPUTER_NOTE, JumpBox, JumpItem, JumpRow, ProjectField, ProjectForm, SHOWN, TicketField, template_help,
-    TicketForm, context_name, priority_name,
+    COMPUTER_NOTE, JumpBox, JumpItem, JumpRow, ProjectField, ProjectForm, SHOWN, TicketField,
+    TicketForm, context_name, priority_name, template_help,
 };
 use crate::tui::image_box::{ImageBox, Phase as ImagePhase};
 use crate::tui::input::{keys, newline_key};
@@ -613,6 +613,11 @@ fn toolchains_lines(b: &ToolchainsBox, w: usize) -> Vec<Line<'static>> {
             format!("context image: {ctx}"),
             theme::faint(),
         ));
+    }
+    if let Some(n) = &b.note {
+        for l in wrap_hard(n, w, "") {
+            v.push(Line::styled(l, theme::fg(theme::NEEDS_YOU)));
+        }
     }
     if let Some(e) = &b.error {
         for l in wrap_hard(e, w, "") {

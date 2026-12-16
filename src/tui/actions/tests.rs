@@ -1871,7 +1871,10 @@ async fn the_form_asks_for_a_url_when_the_context_is_not_in_the_config_and_adds_
     f.key(KeyCode::Enter).await;
     f.run_jobs().await;
     let calls = f.fake.calls();
-    assert_eq!(calls[0], "add_context work https://github.com/me/{project}.git");
+    assert_eq!(
+        calls[0],
+        "add_context work https://github.com/me/{project}.git"
+    );
     assert!(calls[1].starts_with("create_project "), "{calls:?}");
 }
 

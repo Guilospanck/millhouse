@@ -46,6 +46,8 @@ pub struct ToolchainsBox {
     pub cursor: usize,
     pub image: Option<String>,
     pub context_image: Option<String>,
+    /// Advice from the server: image builds need Docker or Podman and none answers.
+    pub note: Option<String>,
     pub phase: Phase,
     /// Why the last save did not go through; the edits stay.
     pub error: Option<String>,
@@ -99,6 +101,10 @@ impl ToolchainsBox {
             cursor: 0,
             image: v["image"].as_str().map(clean),
             context_image: v["context_image"].as_str().map(clean),
+            note: v["runtime_note"]
+                .as_str()
+                .map(clean)
+                .filter(|n| !n.is_empty()),
             phase: Phase::Editing,
             error: None,
         })
@@ -226,6 +232,21 @@ mod tests {
         assert_eq!(b.image, None);
         assert!(ToolchainsBox::from_info(&json!({"project": "x"})).is_none());
         assert!(ToolchainsBox::from_info(&json!({"project": "x", "catalog": []})).is_none());
+    }
+
+    #[test]
+    fn the_runtime_note_comes_from_the_server_and_is_not_made_up() {
+        let mut v = info();
+        assert_eq!(ToolchainsBox::from_info(&v).unwrap().note, None);
+        v["runtime_note"] = json!(
+            "image builds need Docker or Podman running on this computer; it is not (start it: x)"
+        );
+        assert_eq!(
+            ToolchainsBox::from_info(&v).unwrap().note.as_deref(),
+            Some(
+                "image builds need Docker or Podman running on this computer; it is not (start it: x)"
+            )
+        );
     }
 
     #[test]

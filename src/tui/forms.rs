@@ -385,7 +385,10 @@ impl ContextsKnown {
     pub fn from_value(v: &Value) -> Option<ContextsKnown> {
         let names = v.get("contexts")?.as_array()?;
         Some(ContextsKnown {
-            contexts: names.iter().filter_map(|n| n.as_str().map(str::to_string)).collect(),
+            contexts: names
+                .iter()
+                .filter_map(|n| n.as_str().map(str::to_string))
+                .collect(),
             config_path: v.get("config_path")?.as_str()?.to_string(),
             default_template: v.get("default_template")?.as_str()?.to_string(),
         })
@@ -449,8 +452,12 @@ impl ProjectForm {
 
     /// The context to add to the config and its clone URL, when the form asks for one.
     pub fn new_context(&self) -> Option<(String, String)> {
-        self.needs_template()
-            .then(|| (context_name(self.context).to_string(), self.template.trim().to_string()))
+        self.needs_template().then(|| {
+            (
+                context_name(self.context).to_string(),
+                self.template.trim().to_string(),
+            )
+        })
     }
 
     pub fn adds_existing(&self) -> bool {

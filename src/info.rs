@@ -63,6 +63,9 @@ pub struct OshFacts {
     pub doctor_ok: Option<bool>,
     /// What `osh doctor` said was wrong, or why it could not be run.
     pub doctor_note: Option<String>,
+    /// The container runtime as `osh doctor` saw it: `docker, running`, `not running (...)`
+    /// or `unknown`. A VM-only computer passes `osh doctor` without one.
+    pub container_runtime: String,
     pub mcp: Option<OshState>,
     /// Where osh's token for millhouse is kept (never printed).
     pub token_file: String,
@@ -167,6 +170,10 @@ pub fn collect(home: &Path, places: &Places) -> Facts {
         OshAge::Current(_) => Some(false),
         OshAge::Unknown(_) => None,
     });
+    let osh_doctor_out = match &osh_doctor {
+        Some(Ok(o)) => Some(o.stdout.clone()),
+        _ => None,
+    };
     let (doctor_ok, doctor_note) = match osh_doctor {
         None => (None, None),
         Some(Err(e)) => (None, Some(e)),
@@ -175,6 +182,10 @@ pub fn collect(home: &Path, places: &Places) -> Facts {
             (Some(ok), note)
         }
     };
+    let container_runtime = crate::runtime_hint::info_line(&match &osh_doctor_out {
+        Some(o) => crate::runtime_hint::parse_doctor(o),
+        None => crate::runtime_hint::RuntimeState::Unknown,
+    });
     let osh_mcp = match osh_mcp {
         None => None,
         Some(Err(e)) => Some(OshState {
@@ -247,6 +258,7 @@ pub fn collect(home: &Path, places: &Places) -> Facts {
             older,
             doctor_ok,
             doctor_note,
+            container_runtime,
             mcp: osh_mcp,
             token_file: osh_token_file.display().to_string(),
         },
@@ -332,6 +344,7 @@ pub fn render(f: &Facts) -> String {
                 (None, None) => "unknown".to_string(),
             },
         ));
+        rows.push(("container runtime", o.container_runtime.clone()));
         rows.push((
             "osh mcp",
             match &o.mcp {

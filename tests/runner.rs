@@ -12641,6 +12641,37 @@ mod image_flow {
     }
 
     #[tokio::test]
+    async fn a_container_runtime_that_is_not_running_gets_a_start_hint_after_osh_s_own_words() {
+        let env = setup(1);
+        rust_project(&env, "imgd", "");
+        env.fake.script("sandbox_list", vec![sandboxes(&[])]);
+        let docker = "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?";
+        env.fake.script(
+            "sandbox_options",
+            vec![Err(OshError::Refused(docker.into()))],
+        );
+        let Err(ImageFail::Osh(m)) = env.runner.image_preview("imgd").await else {
+            panic!("expected an osh failure");
+        };
+        assert!(m.contains(docker), "osh's own text stays: {m}");
+        let hint = if cfg!(target_os = "macos") {
+            "(start Docker Desktop or Colima (colima start))"
+        } else {
+            "(start Docker: sudo systemctl enable --now docker)"
+        };
+        assert!(m.ends_with(hint), "{m}");
+        // an osh failure that is about something else gets no hint
+        env.fake.script(
+            "sandbox_options",
+            vec![Err(OshError::Refused("no such image".into()))],
+        );
+        let Err(ImageFail::Osh(m)) = env.runner.image_preview("imgd").await else {
+            panic!("expected an osh failure");
+        };
+        assert!(!m.contains("start "), "{m}");
+    }
+
+    #[tokio::test]
     async fn a_shared_sandbox_with_two_images_uses_the_context_image_and_the_flow_writes_both() {
         let env = setup(1);
         // `img.n` and `img_n` share the sandbox mh-p-img-n.

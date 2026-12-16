@@ -28,6 +28,7 @@ fn facts() -> Facts {
             older: Some(false),
             doctor_ok: Some(true),
             doctor_note: None,
+            container_runtime: "docker, running".into(),
             mcp: Some(OshState {
                 on: true,
                 listen: Some("127.0.0.1:17800".into()),
@@ -58,26 +59,27 @@ fn facts() -> Facts {
 fn the_text_is_one_aligned_line_per_fact() {
     let text = render(&facts());
     let expected = "\
-millhouse   0.4.0  /opt/homebrew/bin/millhouse
-config      /home/a/.config/millhouse
-tickets     /home/a/tickets
-computer    this - a/Linux
-server      running (pid 4242), listening on 127.0.0.1:7878, answers
-web page    http://127.0.0.1:7878/
-token file  /home/a/.config/millhouse/token (the token is not shown)
-osh         /home/a/.local/bin/osh, 0.9.0
-osh doctor  passes
-osh mcp     on, listening on 127.0.0.1:17800, 2 clients
-osh token   /home/a/.config/millhouse/osh-token (the token is not shown)
-claude      /home/a/.local/bin/claude, 2.1.0 (Claude Code)
-claude mcp  millhouse is registered, pointing at this server
-computers   2 other: mini, studio (millhouse computers list; no network calls here, millhouse computers add checks one over ssh)
+millhouse          0.4.0  /opt/homebrew/bin/millhouse
+config             /home/a/.config/millhouse
+tickets            /home/a/tickets
+computer           this - a/Linux
+server             running (pid 4242), listening on 127.0.0.1:7878, answers
+web page           http://127.0.0.1:7878/
+token file         /home/a/.config/millhouse/token (the token is not shown)
+osh                /home/a/.local/bin/osh, 0.9.0
+osh doctor         passes
+container runtime  docker, running
+osh mcp            on, listening on 127.0.0.1:17800, 2 clients
+osh token          /home/a/.config/millhouse/osh-token (the token is not shown)
+claude             /home/a/.local/bin/claude, 2.1.0 (Claude Code)
+claude mcp         millhouse is registered, pointing at this server
+computers          2 other: mini, studio (millhouse computers list; no network calls here, millhouse computers add checks one over ssh)
 ";
     assert_eq!(text, expected);
     // every value starts in the same column
     for l in text.lines() {
-        assert_eq!(l.as_bytes()[10], b' ', "{l}");
-        assert_ne!(l.as_bytes()[12], b' ', "{l}");
+        assert_eq!(l.as_bytes()[18], b' ', "{l}");
+        assert_ne!(l.as_bytes()[19], b' ', "{l}");
     }
 }
 
@@ -91,6 +93,8 @@ fn what_could_not_be_looked_at_is_that_lines_state() {
     f.server.answers = None;
     f.osh.version = Some("0.6.0".into());
     f.osh.older = Some(true);
+    f.osh.container_runtime =
+        crate::runtime_hint::info_line(&crate::runtime_hint::RuntimeState::NotRunning);
     f.osh.doctor_ok = Some(false);
     f.osh.doctor_note = Some("MISSING  openshell".into());
     f.osh.mcp = Some(OshState {
@@ -106,7 +110,7 @@ fn what_could_not_be_looked_at_is_that_lines_state() {
     };
     let t = render(&f);
     assert!(
-        t.contains("tickets     unknown (no config at /h/config.toml)"),
+        t.contains("tickets            unknown (no config at /h/config.toml)"),
         "{t}"
     );
     assert!(
@@ -118,8 +122,15 @@ fn what_could_not_be_looked_at_is_that_lines_state() {
         "{t}"
     );
     assert!(t.contains("fails: MISSING  openshell"), "{t}");
-    assert!(t.contains("osh mcp     unknown (no answer in 4 s)"), "{t}");
-    assert!(t.contains("claude      not found"), "{t}");
+    assert!(
+        t.contains("container runtime  not running (image builds need it; VM sandboxes do not)"),
+        "{t}"
+    );
+    assert!(
+        t.contains("osh mcp            unknown (no answer in 4 s)"),
+        "{t}"
+    );
+    assert!(t.contains("claude             not found"), "{t}");
     assert!(!t.contains("claude mcp"), "{t}");
     assert!(t.contains("unreadable (computers.toml: bad)"), "{t}");
 }

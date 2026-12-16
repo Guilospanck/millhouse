@@ -26,6 +26,7 @@ pub mod projects;
 pub mod reset;
 pub mod runner;
 pub mod runner_state;
+pub mod runtime_hint;
 pub(crate) mod scrub;
 pub mod server_check;
 pub mod session_ctl;

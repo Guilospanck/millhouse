@@ -1195,3 +1195,97 @@ async fn recorded_calls_never_hold_arguments() {
     let dump = serde_json::to_string(&calls.recent()).unwrap();
     assert!(!dump.contains("SECRETWORD-0451"), "{dump}");
 }
+
+#[tokio::test]
+async fn a_missing_context_is_asked_for_then_added_by_the_second_call() {
+    let s = start_with_projects("echo octo").await;
+    let cfg = s.dir.path().join("home").join("config.toml");
+    std::fs::write(
+        &cfg,
+        "tickets_dir = \"/unused\"\n[contexts.personal]\nrepo_url_template = \"https://github.com/acme/{project}.git\"\n",
+    )
+    .unwrap();
+    let c = connect(&s).await;
+    let args = json!({"name": "w1", "context": "work"});
+    let r = call(&c, "add_project", args).await;
+    assert_eq!(r.is_error, Some(true));
+    assert_eq!(
+        text(&r),
+        "this computer has no \"work\" context yet. Ask the user for the repository URL pattern for work projects (suggest https://github.com/octo/{project}.git; owner from gh: octo), then call add_project again with repo_url_template set"
+    );
+    assert!(
+        !std::fs::read_to_string(&cfg)
+            .unwrap()
+            .contains("[contexts.work]")
+    );
+    // a bad pattern is refused and nothing is written
+    let bad = json!({"name": "w1", "context": "work", "repo_url_template": "nope"});
+    let r = call(&c, "add_project", bad).await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(text(&r).contains("repo_url_template"), "{}", text(&r));
+    assert!(
+        !std::fs::read_to_string(&cfg)
+            .unwrap()
+            .contains("[contexts.work]")
+    );
+    // the second call writes the table and adds the project
+    let ok = json!({"name": "w1", "context": "work", "repo_url_template": "https://github.com/acme-work/{project}.git"});
+    let v = json_of(&call(&c, "add_project", ok).await);
+    assert_eq!(v["project"]["name"], "w1");
+    assert!(
+        v["note"]
+            .as_str()
+            .unwrap()
+            .contains("added [contexts.work]"),
+        "{v}"
+    );
+    let t = std::fs::read_to_string(&cfg).unwrap();
+    assert!(
+        t.contains("[contexts.work]") && t.contains("acme-work"),
+        "{t}"
+    );
+    // an existing context is never changed: the argument is ignored, and said so
+    let again = json!({"name": "w2", "context": "work", "repo_url_template": "https://example.com/other/{project}.git"});
+    let v = json_of(&call(&c, "add_project", again).await);
+    assert!(v["note"].as_str().unwrap().contains("ignored"), "{v}");
+    assert_eq!(std::fs::read_to_string(&cfg).unwrap(), t);
+}
+
+#[tokio::test]
+async fn create_project_asks_too_and_works_with_the_pattern() {
+    let s = start_with_projects("echo octo").await;
+    std::fs::write(
+        s.dir.path().join("home").join("config.toml"),
+        "tickets_dir = \"/unused\"\n[contexts.personal]\nrepo_url_template = \"https://github.com/acme/{project}.git\"\n",
+    )
+    .unwrap();
+    let c = connect(&s).await;
+    let r = call(
+        &c,
+        "create_project",
+        json!({"name": "w3", "context": "work", "description": "d"}),
+    )
+    .await;
+    assert_eq!(r.is_error, Some(true));
+    assert!(
+        text(&r).ends_with("then call create_project again with repo_url_template set"),
+        "{}",
+        text(&r)
+    );
+    let v = json_of(
+        &call(
+            &c,
+            "create_project",
+            json!({"name": "w3", "context": "work", "description": "d", "repo_url_template": "https://github.com/octo/{project}.git"}),
+        )
+        .await,
+    );
+    assert_eq!(v["project"]["name"], "w3");
+    assert!(
+        v["note"]
+            .as_str()
+            .unwrap()
+            .contains("added [contexts.work]"),
+        "{v}"
+    );
+}
