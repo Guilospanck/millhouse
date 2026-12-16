@@ -93,7 +93,7 @@
         class="fld"
         bind:value={field}
       />
-      <button type="button" class="btn go" disabled={busy} onclick={save}>save</button>
+      <button type="button" class="btn go" disabled={busy || field === ''} title={field === '' ? 'paste the token first' : undefined} onclick={save}>save</button>
     </div>
   {:else}
     <p>{elsewhere(computer ?? '')}</p>
