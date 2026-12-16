@@ -106,3 +106,14 @@ describe('claudeTokenWarning: the bottom line warns of a bad Claude token until 
     expect(rust).toContain('"⚠ Claude token · A"')
   })
 })
+
+describe('statusHints: keys that have nothing to act on are not offered', () => {
+  it('n needs a ticket that needs you, o a pull request', () => {
+    expect(keys({ focus: 'board' })).toContain('n')
+    expect(keys({ focus: 'board', needs: false })).not.toContain('n')
+    expect(keys({ focus: 'drawer' })).toContain('o')
+    expect(keys({ focus: 'drawer', pr: false })).not.toContain('o')
+    expect(keys({ focus: 'agents', pr: false })).not.toContain('o')
+    expect(keys({ focus: 'agents', zoom: 'agents', pr: true })).toContain('o')
+  })
+})

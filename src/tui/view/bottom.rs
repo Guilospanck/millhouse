@@ -80,6 +80,10 @@ fn part_keys(p: Part, app: &App) -> Vec<(&'static str, &'static str)> {
         Part::Live => LIVE,
     };
     let mut keys = hint.to_vec();
+    // `o` opens the selected ticket's pull request: nothing to open without one
+    if !has_pr(p, app) {
+        keys.retain(|(k, _)| *k != "o");
+    }
     // `D` removes the selected project (it asks first)
     if p == Part::Left && app.project.is_some() {
         let at = keys
@@ -106,11 +110,30 @@ fn part_keys(p: Part, app: &App) -> Vec<(&'static str, &'static str)> {
     keys
 }
 
+/// Whether the ticket the keys of part `p` act on has a pull request.
+fn has_pr(p: Part, app: &App) -> bool {
+    let (a, b) = if p == Part::Live {
+        (app.agent_sel.as_ref(), app.ticket.as_ref())
+    } else {
+        (app.ticket.as_ref(), app.agent_sel.as_ref())
+    };
+    a.or(b)
+        .and_then(|id| app.find(id))
+        .is_some_and(|t| t.pr_url.is_some())
+}
+
 fn hint_for(screen: Screen, app: &App) -> Vec<(&'static str, &'static str)> {
     let live = |p| p == Part::Live && app.in_session;
     match screen {
         Screen::Focus(p) | Screen::Zoom(p) if live(p) => IN_SESSION.to_vec(),
-        Screen::Focus(p) => [GLOBAL, &part_keys(p, app)[..], TAIL_FOCUS].concat(),
+        Screen::Focus(p) => {
+            let mut global = GLOBAL.to_vec();
+            // `n` jumps to a ticket that needs you: nothing to jump to when none does
+            if app.needs_you_total() == 0 {
+                global.retain(|(k, _)| *k != "n");
+            }
+            [&global[..], &part_keys(p, app)[..], TAIL_FOCUS].concat()
+        }
         Screen::Zoom(p) => [&part_keys(p, app)[..], TAIL_ZOOM].concat(),
         Screen::Mcp { confirming: false } => MCP.to_vec(),
         Screen::Mcp { confirming: true } => MCP_CONFIRM.to_vec(),
@@ -278,7 +301,7 @@ mod tests {
             }
         }
         let h = hint_for(Screen::Focus(Part::Board), &a);
-        assert!(h.contains(&("n", "next needs you")) && h.contains(&("⌘K", "jump")));
+        assert!(h.contains(&("⌘K", "jump")));
     }
 
     #[test]

@@ -1485,7 +1485,7 @@
       warning={claudeTokenWarning(runner)}
       onwarning={() => openOverlay({ kind: 'claude-token' })}
       {search}
-      hints={statusHints({ mac, focus, zoom, inSession, project: projectFilter !== null, tokenProject: tokenOnLeft })}
+      hints={statusHints({ mac, focus, zoom, inSession, project: projectFilter !== null, tokenProject: tokenOnLeft, needs: statusLine.counts.needs > 0, pr: !!keyed?.pr_url })}
       notify={permission === 'default'}
       onnotify={enableNotifications}
       onhint={(a) => void perform(a)}

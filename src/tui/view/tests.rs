@@ -940,12 +940,15 @@ fn panel_hit_map_has_block_and_key_label_hits() {
         Hit::McpBlock(1),
         Hit::McpKey(0, 'r'),
         Hit::McpKey(0, 'x'),
-        Hit::McpKey(0, 's'),
         Hit::McpKey(0, 'o'),
+        Hit::McpKey(1, 's'),
         Hit::McpKey(1, 'S'),
     ] {
         assert!(hits.area_of(&h).is_some(), "{h:?}\n{}", all(&b));
     }
+    // osh is on at block 0 (no s start), off at block 1 (no o stop, nothing to remove)
+    assert!(hits.area_of(&Hit::McpKey(0, 's')).is_none());
+    assert!(hits.area_of(&Hit::McpKey(1, 'o')).is_none());
     // a key label is on top of its block, and its text is under it
     let r = hits.area_of(&Hit::McpKey(0, 'x')).unwrap();
     assert_eq!(hits.at(r.x, r.y), Some(&Hit::McpKey(0, 'x')));
@@ -1041,11 +1044,31 @@ fn panel_takes_over_the_screen_above_the_bottom_line() {
 }
 
 #[test]
+fn open_pr_is_hinted_only_for_a_ticket_with_a_pull_request() {
+    let mut t = ticket("A-1", Status::InReview);
+    let mut a = app(vec![t.clone()]);
+    a.ticket = Some("A-1".into());
+    let last = |a: &App| {
+        let (b, _) = render(a, &zoom(Part::Details), 200, 24);
+        row(&b, b.area.height - 1)
+    };
+    assert!(!last(&a).contains("open PR"), "{}", last(&a));
+    t.pr_url = Some("https://github.com/a/b/pull/1".into());
+    let mut a = app(vec![t]);
+    a.ticket = Some("A-1".into());
+    assert!(last(&a).contains("o open PR"), "{}", last(&a));
+}
+
+#[test]
 fn bottom_hint_follows_what_is_on_screen() {
     let a = app(vec![]);
     let last = |b: &Buffer| row(b, b.area.height - 1);
 
+    // `n` is offered only while a ticket needs you
     let (b, _) = render(&a, &Layout::default(), 200, 24);
+    assert!(!last(&b).contains("next needs you"), "{}", last(&b));
+    let asking = app(vec![ticket("A-1", Status::NeedsYou)]);
+    let (b, _) = render(&asking, &Layout::default(), 200, 24);
     assert!(last(&b).contains("n next needs you"), "{}", last(&b));
 
     let (b, _) = render(&a, &zoom(Part::Live), 200, 24);
@@ -1901,7 +1924,10 @@ fn focused(p: Part) -> Layout {
 
 #[test]
 fn the_footer_lists_the_keys_of_the_focused_part_and_the_part_keys() {
-    let a = app(vec![ticket("T-1", Status::Working)]);
+    let mut with_pr = ticket("T-1", Status::NeedsYou);
+    with_pr.pr_url = Some("https://github.com/a/b/pull/1".into());
+    let mut a = app(vec![with_pr]);
+    a.ticket = Some("T-1".into());
     for (p, want) in [
         (Part::Board, &["enter open", "H/L move card"][..]),
         (Part::Left, &["J/K project", "N new project"][..]),

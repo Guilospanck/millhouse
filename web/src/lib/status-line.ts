@@ -25,6 +25,10 @@ export interface HintScreen {
   project?: boolean
   /** The left part is on a GitHub project row (`t github token`). */
   tokenProject?: boolean
+  /** A ticket needs you (`n next needs you` is offered only then); unset counts as yes. */
+  needs?: boolean
+  /** The ticket the keys act on has a pull request (`o open PR` is offered only then); unset counts as yes. */
+  pr?: boolean
 }
 
 const h = (keys: string, text: string, action?: WebAction, key?: string): StatusHint => ({ keys, text, action, key })
@@ -55,12 +59,12 @@ function partKeys(s: HintScreen, p: Part): StatusHint[] {
       ]
     // The terminal app's `enter open` here walks the steps summary; the page's steps are clicked.
     case 'drawer':
-      return [h('o', 'open PR', { name: 'OpenPr' }, 'o'), h('e', 'edit', { name: 'Edit' }, 'e')]
+      return [...(s.pr === false ? [] : [h('o', 'open PR', { name: 'OpenPr' }, 'o')]), h('e', 'edit', { name: 'Edit' }, 'e')]
     // The terminal app's `t shell` has no web side yet (docs/parity.json, Shell: later).
     case 'agents':
       return [
         h('enter/i', 'go in', { name: 'EnterSession' }, 'i'),
-        h('o', 'open PR', { name: 'OpenPr' }, 'o'),
+        ...(s.pr === false ? [] : [h('o', 'open PR', { name: 'OpenPr' }, 'o')]),
         h('p', 'hand back', { name: 'HandBack' }, 'p'),
         h('a', 'ask before each step', { name: 'ToggleAskBefore' }, 'a'),
       ]
@@ -79,7 +83,7 @@ export function statusHints(s: HintScreen): StatusHint[] {
   const keys = h('?', 'keys', { name: 'Keys' }, '?')
   if (s.zoom) return [...partKeys(s, part), h('z/esc', 'unzoom', { name: 'Zoom' }, 'z'), keys]
   return [
-    h('n', 'next needs you', { name: 'NextNeedsYou' }, 'n'),
+    ...(s.needs === false ? [] : [h('n', 'next needs you', { name: 'NextNeedsYou' }, 'n')]),
     s.mac ? h('⌘K', 'jump', { name: 'Jump' }, 'Cmd-K') : h('ctrl-K', 'jump', { name: 'Jump' }, 'Ctrl-K'),
     ...partKeys(s, part),
     h('z', 'zoom', { name: 'Zoom' }, 'z'),
