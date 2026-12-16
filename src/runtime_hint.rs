@@ -43,27 +43,150 @@ pub fn runtime_down(text: &str) -> Option<Runtime> {
     docker_down.then_some(Runtime::Docker)
 }
 
-/// How to start `rt` on `os` (`std::env::consts::OS`: `linux`, `macos`, ...).
-pub fn start_hint(rt: Runtime, os: &str) -> String {
-    match (rt, os) {
-        (Runtime::Docker, "macos") => "start Docker Desktop or Colima (colima start)".to_string(),
-        (Runtime::Podman, "macos") => "start the Podman machine (podman machine start)".to_string(),
-        (Runtime::Docker, _) => "start Docker: sudo systemctl enable --now docker".to_string(),
-        (Runtime::Podman, _) => {
-            "start Podman: systemctl --user enable --now podman.socket".to_string()
+/// What this computer has that can run containers: the same OS can start Docker in several
+/// ways (Colima, Docker Desktop, OrbStack, a systemd service...), so the hint names only
+/// the ones that are there.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Installed {
+    pub colima: bool,
+    pub docker_desktop: bool,
+    pub orbstack: bool,
+    pub rancher_desktop: bool,
+    pub podman: bool,
+    /// Linux: Docker's system service (`docker.service` in a system unit folder).
+    pub docker_service: bool,
+    /// Linux: rootless Docker (`docker.service` in the user's unit folder).
+    pub docker_rootless: bool,
+}
+
+impl Installed {
+    /// Looks at this computer once (the answer is kept for the process).
+    pub fn here() -> &'static Installed {
+        static HERE: std::sync::OnceLock<Installed> = std::sync::OnceLock::new();
+        HERE.get_or_init(|| {
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            Installed::detect(
+                std::env::consts::OS,
+                home.as_deref(),
+                std::env::var_os("PATH").as_deref(),
+                &|p| p.exists(),
+            )
+        })
+    }
+
+    /// What `exists` says is there: programs on `path` (and Homebrew's folders), the macOS
+    /// apps, and the Linux unit files.
+    pub fn detect(
+        os: &str,
+        home: Option<&std::path::Path>,
+        path: Option<&std::ffi::OsStr>,
+        exists: &dyn Fn(&std::path::Path) -> bool,
+    ) -> Installed {
+        let mut dirs: Vec<PathBuf> = path
+            .map(|p| std::env::split_paths(p).collect())
+            .unwrap_or_default();
+        for d in [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/home/linuxbrew/.linuxbrew/bin",
+        ] {
+            dirs.push(PathBuf::from(d));
+        }
+        let program = |name: &str| dirs.iter().any(|d| exists(&d.join(name)));
+        let app = |name: &str| {
+            exists(&PathBuf::from("/Applications").join(name))
+                || home.is_some_and(|h| exists(&h.join("Applications").join(name)))
+        };
+        if os == "macos" {
+            Installed {
+                colima: program("colima"),
+                docker_desktop: app("Docker.app"),
+                orbstack: app("OrbStack.app") || program("orb"),
+                rancher_desktop: app("Rancher Desktop.app"),
+                podman: program("podman"),
+                ..Installed::default()
+            }
+        } else {
+            let unit = |dir: &str| exists(&PathBuf::from(dir).join("docker.service"));
+            Installed {
+                podman: program("podman"),
+                docker_service: unit("/usr/lib/systemd/system")
+                    || unit("/lib/systemd/system")
+                    || unit("/etc/systemd/system"),
+                docker_rootless: home
+                    .is_some_and(|h| exists(&h.join(".config/systemd/user/docker.service"))),
+                ..Installed::default()
+            }
         }
     }
 }
 
-/// How to start whichever runtime the computer has, when the error does not say which.
-pub fn generic_start(os: &str) -> String {
+/// The ways to start `rt` (None: either) that this computer has, best first.
+fn ways(rt: Option<Runtime>, os: &str, i: &Installed) -> Vec<&'static str> {
+    let docker = rt != Some(Runtime::Podman);
+    let podman = rt != Some(Runtime::Docker);
+    let mut v = vec![];
     if os == "macos" {
-        "start Docker Desktop, Colima (colima start) or the Podman machine (podman machine start)"
-            .to_string()
+        if docker && i.colima {
+            v.push("Colima: colima start");
+        }
+        if docker && i.docker_desktop {
+            v.push("Docker Desktop: open -a Docker");
+        }
+        if docker && i.orbstack {
+            v.push("OrbStack: open -a OrbStack");
+        }
+        if docker && i.rancher_desktop {
+            v.push("Rancher Desktop: open -a \"Rancher Desktop\"");
+        }
+        if podman && i.podman {
+            v.push("Podman: podman machine start");
+        }
     } else {
-        "sudo systemctl enable --now docker, or for Podman systemctl --user enable --now podman.socket"
-            .to_string()
+        if docker && i.docker_service {
+            v.push("Docker: sudo systemctl enable --now docker");
+        }
+        if docker && i.docker_rootless {
+            v.push("rootless Docker: systemctl --user enable --now docker");
+        }
+        if podman && i.podman {
+            v.push("Podman: systemctl --user enable --now podman.socket");
+        }
     }
+    v
+}
+
+/// How to start `rt` (None: whichever) here, naming only what `i` found; with nothing
+/// found, that one must be installed first.
+pub fn start_with(rt: Option<Runtime>, os: &str, i: &Installed) -> String {
+    let v = ways(rt, os, i);
+    if v.is_empty() {
+        let what = match rt {
+            Some(Runtime::Docker) => "Docker",
+            Some(Runtime::Podman) => "Podman",
+            None => "Docker or Podman",
+        };
+        return if os == "macos" {
+            format!(
+                "no {what} found on this computer: install one (e.g. brew install colima docker), then start it"
+            )
+        } else {
+            format!(
+                "no {what} service found on this computer: install it with your package manager, then start it"
+            )
+        };
+    }
+    format!("start it with {}", v.join(", or "))
+}
+
+/// How to start `rt` on this computer.
+pub fn start_hint(rt: Runtime, os: &str) -> String {
+    start_with(Some(rt), os, Installed::here())
+}
+
+/// How to start whichever runtime this computer has, when the error does not say which.
+pub fn generic_start(os: &str) -> String {
+    start_with(None, os, Installed::here())
 }
 
 /// `text` with the start hint after it when it is a runtime-not-running error; else as it was.
@@ -131,7 +254,7 @@ pub fn info_line(s: &RuntimeState) -> String {
 /// The advice the toolchains box shows when a toolchain needs an image and no runtime answers.
 pub fn image_note(os: &str) -> String {
     format!(
-        "image builds need Docker or Podman running on this computer; it is not (start it: {})",
+        "image builds need Docker or Podman running on this computer; it is not ({})",
         generic_start(os)
     )
 }
@@ -253,27 +376,97 @@ mod tests {
         );
     }
 
+    fn found(os: &str, have: &[&str]) -> Installed {
+        let have: Vec<String> = have.iter().map(|s| s.to_string()).collect();
+        Installed::detect(
+            os,
+            Some(std::path::Path::new("/h")),
+            Some(std::ffi::OsStr::new("/bin")),
+            &|p| have.iter().any(|h| p == std::path::Path::new(h)),
+        )
+    }
+
     #[test]
-    fn the_hint_depends_on_the_runtime_and_the_system() {
+    fn detect_finds_each_way_to_run_containers() {
+        let mac = found(
+            "macos",
+            &[
+                "/opt/homebrew/bin/colima",
+                "/h/Applications/Docker.app",
+                "/bin/podman",
+            ],
+        );
+        assert!(mac.colima && mac.docker_desktop && mac.podman && !mac.orbstack);
+        let linux = found(
+            "linux",
+            &[
+                "/usr/lib/systemd/system/docker.service",
+                "/h/.config/systemd/user/docker.service",
+            ],
+        );
+        assert!(linux.docker_service && linux.docker_rootless && !linux.podman);
+        assert_eq!(found("linux", &[]), Installed::default());
+    }
+
+    #[test]
+    fn the_hint_names_only_what_this_computer_has() {
+        let colima = found("macos", &["/opt/homebrew/bin/colima"]);
         assert_eq!(
-            annotate(DOCKER_DOWN.into(), "linux"),
-            format!("{DOCKER_DOWN} (start Docker: sudo systemctl enable --now docker)")
+            start_with(Some(Runtime::Docker), "macos", &colima),
+            "start it with Colima: colima start"
+        );
+        let desktop = found("macos", &["/Applications/Docker.app"]);
+        assert_eq!(
+            start_with(Some(Runtime::Docker), "macos", &desktop),
+            "start it with Docker Desktop: open -a Docker"
+        );
+        let both = found(
+            "macos",
+            &["/opt/homebrew/bin/colima", "/Applications/Docker.app"],
+        );
+        assert_eq!(
+            start_with(Some(Runtime::Docker), "macos", &both),
+            "start it with Colima: colima start, or Docker Desktop: open -a Docker"
+        );
+        // A Podman error never suggests Docker's ways, and the other way round.
+        let all = found(
+            "macos",
+            &["/opt/homebrew/bin/colima", "/opt/homebrew/bin/podman"],
+        );
+        assert_eq!(
+            start_with(Some(Runtime::Podman), "macos", &all),
+            "start it with Podman: podman machine start"
+        );
+        let linux = found(
+            "linux",
+            &["/usr/lib/systemd/system/docker.service", "/bin/podman"],
+        );
+        assert_eq!(
+            start_with(Some(Runtime::Docker), "linux", &linux),
+            "start it with Docker: sudo systemctl enable --now docker"
+        );
+        assert_eq!(
+            start_with(None, "linux", &linux),
+            "start it with Docker: sudo systemctl enable --now docker, or Podman: systemctl --user enable --now podman.socket"
         );
         assert!(
-            annotate("Cannot connect to Podman".into(), "linux")
-                .ends_with("(start Podman: systemctl --user enable --now podman.socket)")
+            start_with(Some(Runtime::Docker), "linux", &Installed::default())
+                .starts_with("no Docker service found")
         );
         assert!(
-            annotate(DOCKER_DOWN.into(), "macos")
-                .ends_with("(start Docker Desktop or Colima (colima start))")
+            start_with(None, "macos", &Installed::default())
+                .starts_with("no Docker or Podman found")
         );
+    }
+
+    #[test]
+    fn annotate_keeps_osh_text_and_adds_the_hint() {
+        let a = annotate(DOCKER_DOWN.into(), "linux");
         assert!(
-            annotate("Cannot connect to Podman".into(), "macos")
-                .ends_with("(start the Podman machine (podman machine start))")
+            a.starts_with(DOCKER_DOWN) && a.len() > DOCKER_DOWN.len(),
+            "{a}"
         );
         assert_eq!(annotate("boom".into(), "linux"), "boom");
-        assert!(generic_start("macos").contains("Colima (colima start)"));
-        assert!(generic_start("macos").contains("podman machine start"));
     }
 
     #[test]
@@ -303,8 +496,9 @@ mod tests {
             "not running (image builds need it; VM sandboxes do not)"
         );
         assert!(image_note("linux").starts_with(
-            "image builds need Docker or Podman running on this computer; it is not (start it: sudo systemctl"
+            "image builds need Docker or Podman running on this computer; it is not ("
         ));
+        assert!(image_note("linux").ends_with(&format!("{})", generic_start("linux"))));
     }
 
     #[tokio::test]

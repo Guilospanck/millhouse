@@ -12654,12 +12654,15 @@ mod image_flow {
             panic!("expected an osh failure");
         };
         assert!(m.contains(docker), "osh's own text stays: {m}");
-        let hint = if cfg!(target_os = "macos") {
-            "(start Docker Desktop or Colima (colima start))"
-        } else {
-            "(start Docker: sudo systemctl enable --now docker)"
-        };
-        assert!(m.ends_with(hint), "{m}");
+        // The hint names what this computer has, so it is checked against the same lookup.
+        let hint = format!(
+            "({})",
+            millhouse::runtime_hint::start_hint(
+                millhouse::runtime_hint::Runtime::Docker,
+                std::env::consts::OS
+            )
+        );
+        assert!(m.ends_with(&hint), "{m}");
         // an osh failure that is about something else gets no hint
         env.fake.script(
             "sandbox_options",

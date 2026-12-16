@@ -1758,7 +1758,7 @@ async fn the_toolchains_say_when_an_image_is_needed_and_no_container_runtime_ans
     let note = r.info.runtime_note.unwrap();
     assert!(
         note.starts_with(
-            "image builds need Docker or Podman running on this computer; it is not (start it: "
+            "image builds need Docker or Podman running on this computer; it is not ("
         ),
         "{note}"
     );
