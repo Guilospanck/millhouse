@@ -9,8 +9,9 @@ use crate::tui::computer_box::{
 use crate::tui::contexts_box::{self, ContextsBox, Phase as ContextsPhase};
 use crate::tui::editor::{Editor, Mode};
 use crate::tui::forms::{
-    COMPUTER_NOTE, JumpBox, JumpItem, JumpRow, ProjectField, ProjectForm, SHOWN, TOOLCHAINS_HELP,
-    TicketField, TicketForm, VISIBILITY_NOTE, context_name, priority_name, template_help,
+    COMPUTER_NOTE, FORM_HINT_TOOLCHAINS, JumpBox, JumpItem, JumpRow, PICK_HINT, ProjectField,
+    ProjectForm, SHOWN, TOOLCHAINS_HELP, TicketField, TicketForm, ToolchainPick, VISIBILITY_NOTE,
+    context_name, priority_name, template_help,
 };
 use crate::tui::image_box::{ImageBox, Phase as ImagePhase};
 use crate::tui::input::{keys, newline_key};
@@ -114,7 +115,13 @@ fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
             },
             ticket_lines(t),
         ),
-        Overlay::Project(p) => ("new project".into(), project_lines(p, text_w(f.area()))),
+        Overlay::Project(p) => match &p.picker {
+            Some(k) => (
+                "new project · toolchains".into(),
+                pick_lines(k, text_w(f.area())),
+            ),
+            None => ("new project".into(), project_lines(p, text_w(f.area()))),
+        },
         Overlay::Computer(c) => (
             if c.guide.is_some() {
                 "add computer · ssh setup".into()
@@ -987,11 +994,14 @@ fn project_lines(p: &ProjectForm, w: usize) -> Vec<Line<'static>> {
             at(ProjectField::Visibility),
         ));
     }
-    v.push(text_field(
+    v.push(field_shown(
         "toolchains",
-        &p.toolchains,
+        p.toolchains_text(),
         at(ProjectField::Toolchains),
     ));
+    if at(ProjectField::Toolchains) {
+        faint_wrapped(&mut v, TOOLCHAINS_HELP, w);
+    }
     faint_wrapped(
         &mut v,
         if p.adds_existing() {
@@ -1001,13 +1011,46 @@ fn project_lines(p: &ProjectForm, w: usize) -> Vec<Line<'static>> {
         },
         w,
     );
-    faint_wrapped(&mut v, TOOLCHAINS_HELP, w);
     if let Some(e) = &p.error {
         for l in wrap_hard(e, w, "") {
             v.push(Line::styled(l, theme::fg(theme::FAILED)));
         }
     }
-    v.extend(keys_lines("tab next field · enter saves · esc cancels", w));
+    v.extend(keys_lines(
+        if at(ProjectField::Toolchains) {
+            FORM_HINT_TOOLCHAINS
+        } else {
+            "tab next field · enter saves · esc cancels"
+        },
+        w,
+    ));
+    v
+}
+
+/// The toolchains checklist of the new project form: `[x] go` / `[ ] zig`.
+fn pick_lines(k: &ToolchainPick, w: usize) -> Vec<Line<'static>> {
+    let mut v: Vec<Line<'static>> = k
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(i, (id, on))| {
+            let at = i == k.cursor;
+            Line::styled(
+                format!(
+                    "{} [{}] {id}",
+                    if at { ">" } else { " " },
+                    if *on { "x" } else { " " }
+                ),
+                if at {
+                    theme::bold(theme::BRIGHT)
+                } else {
+                    theme::text()
+                },
+            )
+        })
+        .collect();
+    v.push(Line::raw(""));
+    v.extend(keys_lines(PICK_HINT, w));
     v
 }
 
@@ -1781,6 +1824,35 @@ mod tests {
                 assert!(s.contains(&want), "{what} {shift}:\n{s}");
                 assert!(!s.contains(other), "{what} {shift} names {other}:\n{s}");
             }
+        }
+    }
+
+    #[test]
+    fn project_form_toolchains_line_and_checklist_fit_60_and_80_columns() {
+        for w in [60, 80] {
+            let mut p = ProjectForm::new();
+            let s = screen(&Overlay::Project(p.clone()), w, 30);
+            assert!(s.contains("none yet; a run finds them in the files"), "{s}");
+            assert!(!s.contains("separate them with commas"), "{s}");
+            assert!(!s.contains("enter picks toolchains"), "{s}");
+            p.repo_url = "x".into();
+            let s = screen(&Overlay::Project(p.clone()), w, 30);
+            assert!(s.contains("detected from the repository"), "{s}");
+            p.toolchains = vec!["go".into(), "rust".into()];
+            p.focus = ProjectField::Toolchains;
+            let s = screen(&Overlay::Project(p.clone()), w, 30);
+            assert!(s.contains("go, rust"), "{s}");
+            assert!(s.contains("enter picks toolchains"), "{s}");
+            assert!(s.contains("ctrl+s saves"), "{s}");
+            p.key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Enter,
+                crossterm::event::KeyModifiers::NONE,
+            ));
+            let s = screen(&Overlay::Project(p), w, 30);
+            assert!(s.contains("[x] go"), "{s}");
+            assert!(s.contains("[ ] zig"), "{s}");
+            assert!(s.contains("[x] rust"), "{s}");
+            assert!(s.contains("esc back"), "{s}");
         }
     }
 

@@ -5,8 +5,8 @@
   import { dialogFocus } from './dialog-focus'
   import { addContext, addProject, createProject, getContexts } from './api'
   import { confirmDiscard } from './board'
-  import { TOOLCHAINS_HELP, VISIBILITY_NOTE, existingProjectBody, needsTemplate, newProjectBody, templateError, templateHelp } from './projects'
-  import { parseIds } from './toolchains'
+  import { VISIBILITY_NOTE, existingProjectBody, needsTemplate, newProjectBody, templateError, templateHelp, toolchainsText, togglePick } from './projects'
+  import { CATALOG_IDS } from './toolchains'
   import type { Context, ContextsInfo } from './types'
 
   let {
@@ -28,7 +28,7 @@
   let description = $state('')
   let isPublic = $state(false)
   let repoUrl = $state('')
-  let toolchains = $state('')
+  let toolchains = $state<string[]>([])
   /** What this computer's server says about contexts; `null` until it answers (then nothing extra is asked). */
   let info = $state<ContextsInfo | null>(null)
   /** The clone URL of a context the config lacks. */
@@ -44,7 +44,7 @@
   let error = $state<string | null>(null)
   let reply = $state<{ lines: string[]; ticketId: string | null } | null>(null)
 
-  const dirty = $derived(name !== '' || description !== '' || repoUrl !== '' || toolchains !== '' || isPublic)
+  const dirty = $derived(name !== '' || description !== '' || repoUrl !== '' || toolchains.length > 0 || isPublic)
   const cancel = () => {
     if (reply) oncreated(reply.ticketId)
     else if (confirmDiscard(dirty)) oncancel()
@@ -56,11 +56,6 @@
   async function submit(e: SubmitEvent) {
     e.preventDefault()
     if (!ready || busy) return
-    const got = parseIds(toolchains)
-    if ('error' in got) {
-      error = got.error
-      return
-    }
     if (asks) {
       const bad = templateError(template)
       if (bad) {
@@ -77,13 +72,13 @@
         if (info) info = { ...info, contexts: [...info.contexts, context] }
       }
       if (!existing) {
-        const r = await createProject(newProjectBody({ name, context, description, isPublic, toolchains: got.ids }))
+        const r = await createProject(newProjectBody({ name, context, description, isPublic, toolchains }))
         reply = {
           lines: [`Created ${r.repo_url}.`, `Ticket ${r.ticket_id} was added. Clone it with:`, r.clone_command],
           ticketId: r.ticket_id,
         }
       } else {
-        const r = await addProject(existingProjectBody({ name, context, repoUrl, description, toolchains: got.ids }))
+        const r = await addProject(existingProjectBody({ name, context, repoUrl, description, toolchains }))
         reply = { lines: [r.note ?? `Added ${r.project.name}.`], ticketId: null }
       }
     } catch (err) {
@@ -123,8 +118,13 @@
         {:else}
           <div class="row"><span class="lab">visibility</span><Cycle values={['private', 'public']} value={isPublic ? 'public' : 'private'} label="Visibility" onchange={(v) => (isPublic = v === 'public')} /></div>
         {/if}
-        <label class="row"><span class="lab">toolchains</span><input class="fld" placeholder="go, zig, node" bind:value={toolchains} /></label>
-        <p class="faint">{TOOLCHAINS_HELP}</p>
+        <div class="row"><span class="lab">toolchains</span><span class="faint" aria-live="polite">{toolchainsText(toolchains, existing)}</span></div>
+        <div class="picks" role="group" aria-label="Toolchains">
+          {#each CATALOG_IDS as id (id)}
+            {@const on = toolchains.includes(id)}
+            <button type="button" class="pick" class:on role="checkbox" aria-checked={on} onclick={() => (toolchains = togglePick(toolchains, id, CATALOG_IDS))}>[{on ? 'x' : ' '}] {id}</button>
+          {/each}
+        </div>
         <p class="faint">{existing ? 'adds the existing repository' : 'creates a new repository (leave repository empty)'}</p>
         {#if error}<p class="err" role="alert">{error}</p>{/if}
         <div class="dfoot">
@@ -145,5 +145,22 @@
   .faint {
     color: var(--faint);
     margin: 0;
+  }
+  .picks {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+  }
+  .pick {
+    font: inherit;
+    background: none;
+    border: 0;
+    padding: 0;
+    color: var(--text, inherit);
+    cursor: pointer;
+    white-space: pre;
+  }
+  .pick.on {
+    color: var(--bright, inherit);
   }
 </style>

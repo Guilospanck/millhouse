@@ -642,7 +642,7 @@ fn project_form_sends_the_toolchains_it_was_given() {
     f.name = "app".into();
     f.context = Context::Personal;
     f.description = "d".into();
-    f.toolchains = "zig, go  go".into();
+    f.toolchains = vec!["go".into(), "zig".into()];
     let (existing, v) = f.payload().unwrap();
     assert!(!existing);
     assert_eq!(v["toolchains"], json!(["go", "zig"]));
@@ -650,17 +650,59 @@ fn project_form_sends_the_toolchains_it_was_given() {
     let (existing, v) = f.payload().unwrap();
     assert!(existing);
     assert_eq!(v["toolchains"], json!(["go", "zig"]));
-    // none given: the key is left out (detected for an existing repository)
-    f.toolchains = " ".into();
-    assert!(f.payload().unwrap().1.get("toolchains").is_none());
-    f.toolchains = "cobol".into();
-    assert!(f.payload().unwrap_err().contains("cobol"));
-    // the toolchains line is the last field of the form
-    f.focus = crate::tui::forms::ProjectField::RepoUrl;
-    f.key(code(KeyCode::Tab));
+    // none picked: the key is left out (detected for an existing repository)
     f.toolchains.clear();
-    f.key(k('g'));
-    assert_eq!(f.toolchains, "g");
+    assert!(f.payload().unwrap().1.get("toolchains").is_none());
+}
+
+#[test]
+fn toolchains_picker_toggles_keeps_on_enter_and_drops_on_esc() {
+    let mut f = ProjectForm::new();
+    f.focus = ProjectField::Toolchains;
+    f.toolchains = vec!["zig".into()];
+    // enter opens the picker instead of saving the form
+    assert!(matches!(f.key(code(KeyCode::Enter)), FormOut::None));
+    let p = f.picker.as_ref().unwrap();
+    assert_eq!(p.rows.len(), crate::toolchains::CATALOG.len());
+    assert_eq!(p.ids(), ["zig"]);
+    f.key(k('j'));
+    f.key(code(KeyCode::Down));
+    f.key(k('k'));
+    f.key(k(' ')); // toggles the second row
+    f.key(code(KeyCode::Up));
+    f.key(k(' ')); // the first row
+    // esc: back, the old pick stays
+    f.key(code(KeyCode::Esc));
+    assert!(f.picker.is_none());
+    assert_eq!(f.toolchains, ["zig"]);
+    // space opens it as well; enter keeps the picks, in catalog order
+    f.key(k(' '));
+    assert!(f.picker.is_some());
+    f.key(k(' '));
+    f.key(code(KeyCode::Enter));
+    assert!(f.picker.is_none());
+    let want: Vec<&str> = crate::toolchains::CATALOG
+        .iter()
+        .map(|e| e.id)
+        .filter(|id| *id == "zig" || *id == crate::toolchains::CATALOG[0].id)
+        .collect();
+    assert_eq!(f.toolchains.len(), 2, "{:?}", f.toolchains);
+    assert_eq!(f.toolchains, want);
+    // esc on the form itself still cancels
+    assert!(matches!(f.key(code(KeyCode::Esc)), FormOut::Cancel));
+    // enter on another field still saves
+    f.focus = ProjectField::Name;
+    assert!(matches!(f.key(code(KeyCode::Enter)), FormOut::Submit));
+}
+
+#[test]
+fn toolchains_line_says_what_none_means() {
+    let mut f = ProjectForm::new();
+    assert_eq!(f.toolchains_text(), TOOLCHAINS_NONE_NEW);
+    f.repo_url = "git@x:y/z.git".into();
+    assert_eq!(f.toolchains_text(), TOOLCHAINS_NONE_EXISTING);
+    f.toolchains = vec!["go".into(), "rust".into()];
+    assert_eq!(f.toolchains_text(), "go, rust");
 }
 
 #[test]
@@ -850,10 +892,6 @@ fn project_form_text_fields_insert_at_the_cursor_and_choices_still_switch() {
     assert_eq!(f.focus, ProjectField::Visibility);
     f.key(code(KeyCode::Left));
     assert!(f.public);
-    f.key(code(KeyCode::Tab)); // toolchains
-    typ(&mut f, "go zig");
-    f.key(ctrl('w'));
-    assert_eq!(f.toolchains, "go ");
 }
 
 fn ctrl(c: char) -> KeyEvent {

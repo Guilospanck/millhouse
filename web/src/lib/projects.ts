@@ -73,9 +73,23 @@ export function projectMarks(c: StatusCounts): ProjectMark[] {
   return all.filter((m) => m.n > 0)
 }
 
-/** The grey line under the toolchains field (the terminal app's `TOOLCHAINS_HELP`). */
-export const TOOLCHAINS_HELP =
-  'toolchains: go, zig, node, python, rust, c (separate them with commas or spaces); empty detects them for an existing repository'
+/** What the toolchains line says while none is picked: a new repository, an existing one (the terminal app's `TOOLCHAINS_NONE_*`). */
+export const TOOLCHAINS_NONE_NEW = 'none yet; a run finds them in the files'
+export const TOOLCHAINS_NONE_EXISTING = 'detected from the repository'
+
+/** The toolchains line: the picks, or what happens with none. */
+export function toolchainsText(picked: string[], existing: boolean): string {
+  if (picked.length > 0) return picked.join(', ')
+  return existing ? TOOLCHAINS_NONE_EXISTING : TOOLCHAINS_NONE_NEW
+}
+
+/** `picked` with `id` toggled, in catalog order. */
+export function togglePick(picked: string[], id: string, all: readonly string[]): string[] {
+  const on = new Set(picked)
+  if (on.has(id)) on.delete(id)
+  else on.add(id)
+  return all.filter((x) => on.has(x))
+}
 
 /** Shown instead of the visibility field while a repository is given (the terminal app's `VISIBILITY_NOTE`). */
 export const VISIBILITY_NOTE = 'visibility applies only to a new repository'

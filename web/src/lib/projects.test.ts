@@ -5,6 +5,10 @@ import {
   filterByProject,
   newProjectBody,
   projectMarks,
+  togglePick,
+  toolchainsText,
+  TOOLCHAINS_NONE_EXISTING,
+  TOOLCHAINS_NONE_NEW,
   unknownProject,
 } from './projects'
 import type { ProjectEntry, StatusCounts, TicketEntry } from './types'
@@ -122,5 +126,22 @@ describe('defaultProject', () => {
     expect(defaultProject(['a'], null)).toBe('a')
     expect(defaultProject(['a', 'b'], null)).toBe('')
     expect(defaultProject([], null)).toBe('')
+  })
+})
+
+describe('new project toolchains', () => {
+  const all = ['go', 'zig', 'node']
+  it('the line shows the picks, or what none means for a new and an existing repository', () => {
+    expect(toolchainsText(['go', 'node'], false)).toBe('go, node')
+    expect(toolchainsText([], false)).toBe(TOOLCHAINS_NONE_NEW)
+    expect(toolchainsText([], true)).toBe(TOOLCHAINS_NONE_EXISTING)
+  })
+  it('toggling adds and removes an id, in catalog order', () => {
+    expect(togglePick(['node'], 'go', all)).toEqual(['go', 'node'])
+    expect(togglePick(['go', 'node'], 'go', all)).toEqual(['node'])
+  })
+  it('the picked list goes in the body', () => {
+    const f = { name: 'a', context: 'personal' as const, description: 'd', isPublic: false, repoUrl: 'u' }
+    expect(newProjectBody({ ...f, toolchains: togglePick([], 'zig', all) }).toolchains).toEqual(['zig'])
   })
 })

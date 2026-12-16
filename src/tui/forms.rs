@@ -16,8 +16,17 @@ pub fn template_help(context: &str, config_path: &str) -> String {
     )
 }
 
-/// The grey line under the toolchains field of the new project form (the web form's is the same).
-pub const TOOLCHAINS_HELP: &str = "toolchains: go, zig, node, python, rust, c (separate them with commas or spaces); empty detects them for an existing repository";
+/// What the toolchains line says while nothing is picked, for a new repository and for an
+/// existing one (the web form's is the same).
+pub const TOOLCHAINS_NONE_NEW: &str = "none yet; a run finds them in the files";
+pub const TOOLCHAINS_NONE_EXISTING: &str = "detected from the repository";
+/// The grey line under the toolchains line while it is focused.
+pub const TOOLCHAINS_HELP: &str = "enter picks toolchains";
+/// The key line of the toolchains checklist.
+pub const PICK_HINT: &str = "j/k move · space toggles · enter done · esc back";
+/// The key line of the form while the toolchains line is focused.
+pub const FORM_HINT_TOOLCHAINS: &str =
+    "tab next field · enter picks toolchains · ctrl+s saves · esc cancels";
 
 /// Why the visibility line is not shown while a repository is given.
 pub const VISIBILITY_NOTE: &str = "visibility applies only to a new repository";
@@ -350,6 +359,34 @@ const PROJECT_FIELDS: [ProjectField; 7] = [
     ProjectField::Toolchains,
 ];
 
+/// The toolchains checklist of the new project form: a row per catalog entry. It works on a
+/// copy, so `esc` leaves the form's picks as they were.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolchainPick {
+    pub rows: Vec<(&'static str, bool)>,
+    pub cursor: usize,
+}
+
+impl ToolchainPick {
+    pub fn new(picked: &[String]) -> ToolchainPick {
+        ToolchainPick {
+            rows: crate::toolchains::CATALOG
+                .iter()
+                .map(|e| (e.id, picked.iter().any(|p| p == e.id)))
+                .collect(),
+            cursor: 0,
+        }
+    }
+
+    pub fn ids(&self) -> Vec<String> {
+        self.rows
+            .iter()
+            .filter(|r| r.1)
+            .map(|r| r.0.to_string())
+            .collect()
+    }
+}
+
 /// New project: with a repository address it adds an existing repository, without one it
 /// creates a new repository.
 #[derive(Debug, Clone)]
@@ -360,9 +397,11 @@ pub struct ProjectForm {
     pub description: LineInput,
     pub repo_url: LineInput,
     pub public: bool,
-    /// Toolchain ids, separated by commas or spaces; empty detects them (an existing
+    /// The toolchain ids picked, in catalog order; empty detects them (an existing
     /// repository) or leaves them out (a new, empty one).
-    pub toolchains: LineInput,
+    pub toolchains: Vec<String>,
+    /// The checklist, while it is open.
+    pub picker: Option<ToolchainPick>,
     pub focus: ProjectField,
     /// What this computer's server said about contexts (`GET /api/contexts`); `None` until it
     /// answers, and then nothing is asked beyond the form's own fields.
@@ -416,7 +455,8 @@ impl ProjectForm {
             description: LineInput::new(),
             repo_url: LineInput::new(),
             public: false,
-            toolchains: LineInput::new(),
+            toolchains: Vec::new(),
+            picker: None,
             focus: ProjectField::Name,
             known: None,
             template: LineInput::new(),
@@ -466,6 +506,17 @@ impl ProjectForm {
         })
     }
 
+    /// What the toolchains line shows: the picks, or what happens with none.
+    pub fn toolchains_text(&self) -> String {
+        if !self.toolchains.is_empty() {
+            self.toolchains.join(", ")
+        } else if self.adds_existing() {
+            TOOLCHAINS_NONE_EXISTING.into()
+        } else {
+            TOOLCHAINS_NONE_NEW.into()
+        }
+    }
+
     pub fn adds_existing(&self) -> bool {
         !self.repo_url.trim().is_empty()
     }
@@ -476,6 +527,28 @@ impl ProjectForm {
         }
         if k.modifiers == KeyModifiers::CONTROL && k.code == KeyCode::Char('s') {
             return FormOut::Submit;
+        }
+        if let Some(p) = self.picker.as_mut() {
+            let last = p.rows.len() - 1;
+            match k.code {
+                KeyCode::Esc => self.picker = None,
+                KeyCode::Enter => {
+                    self.toolchains = p.ids();
+                    self.picker = None;
+                }
+                KeyCode::Down | KeyCode::Char('j') => p.cursor = (p.cursor + 1).min(last),
+                KeyCode::Up | KeyCode::Char('k') => p.cursor = p.cursor.saturating_sub(1),
+                KeyCode::Char(' ') => p.rows[p.cursor].1 = !p.rows[p.cursor].1,
+                _ => {}
+            }
+            return FormOut::None;
+        }
+        if self.focus == ProjectField::Toolchains
+            && matches!(k.code, KeyCode::Enter | KeyCode::Char(' '))
+            && k.modifiers.is_empty()
+        {
+            self.picker = Some(ToolchainPick::new(&self.toolchains));
+            return FormOut::None;
         }
         match k.code {
             KeyCode::Tab => self.focus = cycle(&self.fields(), self.focus, true),
@@ -495,9 +568,7 @@ impl ProjectForm {
                 ProjectField::RepoUrl => {
                     type_text(&mut self.repo_url, k);
                 }
-                ProjectField::Toolchains => {
-                    type_text(&mut self.toolchains, k);
-                }
+                ProjectField::Toolchains => {}
                 ProjectField::Context => {
                     if let Some(fw) = is_cycle_key(k) {
                         self.context = cycle(&[Context::Personal, Context::Work], self.context, fw);
@@ -525,13 +596,7 @@ impl ProjectForm {
             crate::config::check_new_context(&n, &t)?;
         }
         let desc = self.description.trim();
-        let ids: Vec<String> = self
-            .toolchains
-            .split([',', ' '])
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
-        let ids = crate::toolchains::check_ids(&ids)?;
+        let ids = crate::toolchains::check_ids(&self.toolchains)?;
         if self.adds_existing() {
             let mut v = json!({"name": name, "context": context, "repo_url": self.repo_url.trim()});
             if !desc.is_empty() {

@@ -467,6 +467,11 @@
       "web": "web/src/lib/board.ts"
     },
     {
+      "rule": "new project form toolchains: a checklist of the catalog (the line shows the picks, or what none means for a new and an existing repository; enter or space opens it in the terminal app, checkboxes inline on the web)",
+      "rust": "src/tui/forms.rs",
+      "web": "web/src/lib/projects.ts"
+    },
+    {
       "rule": "toolchains box",
       "rust": "src/tui/toolchains_box.rs",
       "web": "web/src/lib/toolchains.ts"
