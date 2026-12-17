@@ -473,6 +473,10 @@ impl ProjectForm {
             here.to_string()
         };
         f.computers = offered;
+        // the computer comes first: it decides the contexts the rest of the form offers
+        if f.computers.len() > 1 {
+            f.focus = ProjectField::Computer;
+        }
         f
     }
 

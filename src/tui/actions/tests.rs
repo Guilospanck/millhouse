@@ -5053,6 +5053,8 @@ async fn an_unreachable_computer_is_not_offered() {
                 vec![crate::computers::this_computer(), "mini", "idle"]
             );
             assert_eq!(p.computer, crate::computers::this_computer());
+            // the computer comes first: it decides the contexts offered below it
+            assert_eq!(p.focus, crate::tui::forms::ProjectField::Computer);
         }
         _ => panic!("form"),
     }
@@ -5107,7 +5109,8 @@ async fn with_one_computer_the_field_is_text_and_not_a_stop() {
     match &mut f.ui.overlay {
         Some(Overlay::Project(p)) => {
             assert_eq!(p.computers.len(), 1);
-            p.focus = crate::tui::forms::ProjectField::Name;
+            // nothing to choose: the form starts on the name
+            assert_eq!(p.focus, crate::tui::forms::ProjectField::Name);
             p.key(crossterm::event::KeyEvent::from(KeyCode::Tab));
             assert_eq!(
                 p.focus,
