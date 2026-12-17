@@ -1737,12 +1737,8 @@ impl<A: ApiLike> Actor<A> {
             return;
         }
         if let Some(Overlay::Token(b)) = ui.overlay.as_mut() {
-            if b.state != TokenState::Checking {
-                b.field.paste(text);
-                if b.field.take_refused() {
-                    app.set_flash("that is too long for a token", now);
-                }
-                b.state = TokenState::Idle;
+            if b.paste(text) {
+                app.set_flash("that is too long for a token", now);
             }
             return;
         }

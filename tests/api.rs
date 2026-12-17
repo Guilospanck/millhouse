@@ -1020,7 +1020,7 @@ async fn a_pasted_claude_token_goes_to_the_runner_and_never_comes_back() {
         Box::pin(async move {
             match t.expose() {
                 "tok-refused" => Err(TokenStoreError::Failed("osh refused it".into())),
-                "tok a" => Err(TokenStoreError::Invalid("no spaces".into())),
+                "tok-invalid" => Err(TokenStoreError::Invalid("not a token".into())),
                 _ => Ok(TokenHealth {
                     state: TokenState::Ok,
                     checked_at: None,
@@ -1040,8 +1040,12 @@ async fn a_pasted_claude_token_goes_to_the_runner_and_never_comes_back() {
     // The provider may be left out: the Claude one.
     let (s, _) = send_json(&app, paste(r#"{"token":"tok-test-value"}"#)).await;
     assert_eq!(s, StatusCode::OK);
-    let (s, v) = send_json(&app, paste(r#"{"token":"tok a"}"#)).await;
+    let (s, v) = send_json(&app, paste(r#"{"token":"tok-invalid"}"#)).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    // A copy off a wrapped screen (spaces, line breaks, a frame's bars) is stored cleaned.
+    let (s, v) = send_json(&app, paste("{\"token\":\"tok-te st\\n │-va\\r\\nlue\"}")).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(seen.lock().unwrap().last().unwrap().1, "tok-test-value");
     let (s, v) = send_json(&app, paste(r#"{"token":"tok-refused"}"#)).await;
     assert_eq!(s, StatusCode::BAD_GATEWAY, "{v}");
     assert_eq!(v["error"], "osh refused it");
@@ -1066,7 +1070,7 @@ async fn a_pasted_claude_token_goes_to_the_runner_and_never_comes_back() {
     )
     .await;
     assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
-    assert_eq!(seen.lock().unwrap().len(), 4);
+    assert_eq!(seen.lock().unwrap().len(), 5);
     assert_eq!(
         seen.lock().unwrap()[0],
         ("claude-code".into(), "tok-test-value".into())
@@ -2938,17 +2942,9 @@ repo_url_template = "https://github.com/acme/{project}.git"
         ticket(&t.app, "foo", Some("github_token"));
         let (s, v) = send_json(&t.app.app, token_post("foo", "  \n ")).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
-        let (s, v) = send_json(&t.app.app, token_post("foo", "tok-a tok-b\nx")).await;
-        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
-        assert_eq!(
-            v["error"],
-            "check: the pasted text is not a token (it has spaces or line breaks inside)"
-        );
-        assert!(!v.to_string().contains("tok-a"));
-        assert!(t.store.sets.lock().unwrap().is_empty());
-        let (s, _) = send_json(&t.app.app, token_post("foo", " tok-test\n")).await;
+        let (s, _) = send_json(&t.app.app, token_post("foo", " tok-te st\n │-x\r\n")).await;
         assert_eq!(s, StatusCode::OK);
-        assert_eq!(t.store.sets.lock().unwrap()[0].1, "tok-test");
+        assert_eq!(t.store.sets.lock().unwrap()[0].1, "tok-test-x");
         let (s, v) = send_json(&t.app.app, token_post("nope", "tok-test")).await;
         assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
     }

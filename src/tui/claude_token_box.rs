@@ -193,7 +193,7 @@ impl ClaudeTokenBox {
             self.state = ClaudeTokenState::Failed(self.elsewhere());
             return false;
         }
-        self.field.paste(text);
+        self.field.paste_copied(text);
         self.state = ClaudeTokenState::Idle;
         self.field.take_refused()
     }
@@ -315,6 +315,19 @@ mod tests {
         b.done(true, Err("osh refused it".into()));
         assert_eq!(b.state, ClaudeTokenState::Failed("osh refused it".into()));
         assert!(b.field.is_empty(), "an error clears the field");
+    }
+
+    #[test]
+    fn a_copy_off_a_wrapped_screen_pastes_as_one_token() {
+        for text in ["pot\nat\no", "pot at o"] {
+            let a = App::new();
+            let mut b = ClaudeTokenBox::open(&a);
+            assert!(!b.paste(text));
+            let BoxOut::Send(s) = b.key(key(KeyCode::Enter)) else {
+                panic!("not sent")
+            };
+            assert_eq!(s.expose(), "potato");
+        }
     }
 
     #[test]

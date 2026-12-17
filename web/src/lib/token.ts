@@ -1,3 +1,8 @@
+/** A token copied off a wrapped screen: all whitespace and box-drawing characters (U+2500..U+257F) dropped. */
+export function cleanToken(s: string): string {
+  return s.replace(/[\s\u2500-\u257F]/g, '')
+}
+
 const KEY = 'millhouse-token'
 let memory: string | null = null
 

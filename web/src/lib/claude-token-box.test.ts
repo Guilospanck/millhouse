@@ -34,6 +34,8 @@ describe('the Claude token box (as src/tui/claude_token_box.rs)', () => {
   it('sends a trimmed token, never an empty one, and keeps it out of errors', () => {
     expect(tokenToSend('  tok-test \n')).toBe('tok-test')
     expect(tokenToSend(' \n')).toBeNull()
+    expect(tokenToSend('pot\nat o')).toBe('potato')
+    expect(tokenToSend(' po\u2502t \r\n at o ')).toBe('potato')
     expect(errorText(new Error('bad tok-test here'), ' tok-test ')).toBe('bad … here')
     expect(elsewhere('mini')).toBe("This is mini's board: paste its token on mini (its terminal app or web page).")
   })

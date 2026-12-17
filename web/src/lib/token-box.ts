@@ -1,3 +1,4 @@
+import { cleanToken } from './token'
 import type { HistoryEntry, ProjectEntry, Ticket, TokenStored } from './types'
 
 /** The kind a ticket is blocked with when it needs the owner's GitHub token. */
@@ -61,9 +62,9 @@ export function why(info: ProjectEntry['github_token'], reason: string | null | 
   return 'GitHub refused the stored token'
 }
 
-/** The text to send: trimmed, or null when empty. */
+/** The text to send: whitespace and box-drawing characters dropped (a token has none), or null when empty. */
 export function tokenToSend(field: string): string | null {
-  const t = field.trim()
+  const t = cleanToken(field)
   return t === '' ? null : t
 }
 
@@ -78,7 +79,7 @@ export function summary(r: TokenStored): string {
 /** An error's text for the dialog. The server never echoes the token; this also drops it if it did. */
 export function errorText(e: unknown, token: string): string {
   const m = e instanceof Error ? e.message : 'the token could not be stored'
-  const t = token.trim()
+  const t = cleanToken(token)
   return t ? m.split(t).join('…') : m
 }
 

@@ -1098,7 +1098,11 @@ async fn store_github_token(
     ApiPath(name): ApiPath<String>,
     ApiJson(b): ApiJson<TokenBody>,
 ) -> Result<Response, ApiError> {
-    let done = projects_of(&s)?.store_github_token(&name, &b.token).await?;
+    // Spaces and line breaks from a copy off a wrapped screen are dropped (a token has none).
+    let token = crate::claude_login::Pasted::new(crate::claude_login::clean_token(&b.token));
+    let done = projects_of(&s)?
+        .store_github_token(&name, token.expose())
+        .await?;
     Ok(Json(done).into_response())
 }
 
@@ -2249,7 +2253,11 @@ async fn store_claude_token(
         .token_storer()
         .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "the runner is not running"))?;
     let provider = b.provider.unwrap_or_else(|| CLAUDE_PROVIDER.to_string());
-    match store(provider, b.token).await {
+    // A copy off a wrapped screen carries spaces and line breaks: dropped before the
+    // length check in the store (the body limit bounds the input; cleaning only shrinks it).
+    let token =
+        crate::claude_login::Pasted::new(crate::claude_login::clean_token(b.token.expose()));
+    match store(provider, token).await {
         Ok(h) => Ok(Json(h)),
         Err(E::Invalid(e)) => Err(ApiError::new(StatusCode::BAD_REQUEST, e)),
         Err(E::Unknown(e)) => Err(ApiError::new(StatusCode::CONFLICT, e)),

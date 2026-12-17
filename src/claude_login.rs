@@ -83,6 +83,15 @@ impl Drop for Pasted {
     }
 }
 
+/// A token as copied off a screen: whitespace (a wrapped row brings a line break or
+/// padding) and box-drawing characters (U+2500 to U+257F, a frame's `│`) dropped, since
+/// a token has neither. The input is bounded by the route's body limit.
+pub fn clean_token(t: &str) -> String {
+    t.chars()
+        .filter(|c| !c.is_whitespace() && !('\u{2500}'..='\u{257F}').contains(c))
+        .collect()
+}
+
 /// The most bytes a pasted token may have.
 pub const MAX_PASTED: usize = 512;
 
@@ -488,6 +497,11 @@ mod tests {
         let p: Pasted = serde_json::from_str("\"tok-test\"").unwrap();
         assert_eq!(p.expose(), "tok-test");
         assert_eq!(format!("{p:?}"), "Pasted(..)");
+    }
+
+    #[test]
+    fn a_copied_token_is_cleaned() {
+        assert_eq!(clean_token("pot\nat o\u{2502} "), "potato");
     }
 
     #[test]

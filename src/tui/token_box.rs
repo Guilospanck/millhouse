@@ -148,6 +148,19 @@ impl TokenBox {
     }
 }
 
+impl TokenBox {
+    /// A paste fills the field (not while a check runs): spaces, line breaks and a frame's
+    /// bars from a copy off a wrapped screen are left out. True when it was too long.
+    pub fn paste(&mut self, text: &str) -> bool {
+        if self.state == TokenState::Checking {
+            return false;
+        }
+        self.field.paste_copied(text);
+        self.state = TokenState::Idle;
+        self.field.take_refused()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,6 +197,16 @@ mod tests {
             "github_token": {"link": "l", "days_left": 18}}),
         );
         assert!(TokenBox::for_project(&a, "p").is_none());
+    }
+
+    #[test]
+    fn a_copy_off_a_wrapped_screen_pastes_as_one_token() {
+        let a = app_with(gh(serde_json::json!({"link": "l", "days_left": 18})));
+        for text in ["pot\nat\no", "pot at o"] {
+            let mut b = TokenBox::for_project(&a, "p").unwrap();
+            assert!(!b.paste(text));
+            assert_eq!(b.field.take().expose(), "potato");
+        }
     }
 
     #[test]

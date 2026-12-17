@@ -45,6 +45,8 @@ describe('helpers', () => {
   it('trims and refuses an empty field', () => {
     expect(tokenToSend('  tok-test \n')).toBe('tok-test')
     expect(tokenToSend('   ')).toBeNull()
+    expect(tokenToSend('pot\nat o')).toBe('potato')
+    expect(tokenToSend(' po\u2502t \r\n at o ')).toBe('potato')
   })
 })
 

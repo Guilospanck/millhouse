@@ -1,4 +1,5 @@
 import { claudeTokenWarns } from './toasts'
+import { cleanToken } from './token'
 import type { RunnerStatus } from './types'
 
 /** The texts of the terminal app's Claude token box (src/tui/claude_token_box.rs). */
@@ -41,15 +42,15 @@ export function resultText(stored: boolean, h: { state: string; reason: string }
   return { text: `${h.state}: ${h.reason}`, failed: false }
 }
 
-/** The text to send: trimmed, or null when empty. */
+/** The text to send: whitespace and box-drawing characters dropped (a token has none), or null when empty. */
 export function tokenToSend(field: string): string | null {
-  const t = field.trim()
+  const t = cleanToken(field)
   return t === '' ? null : t
 }
 
 /** An error's text for the box. The server never echoes the token; this also drops it if it did. */
 export function errorText(e: unknown, token: string): string {
   const m = e instanceof Error ? e.message : 'the token could not be stored'
-  const t = token.trim()
+  const t = cleanToken(token)
   return t ? m.split(t).join('…') : m
 }

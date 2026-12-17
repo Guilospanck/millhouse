@@ -412,7 +412,7 @@
       "web": "web/src/lib/project-actions.ts"
     },
     {
-      "rule": "token box",
+      "rule": "token box (a paste drops whitespace and box-drawing characters, as does the server)",
       "rust": "src/tui/token_box.rs",
       "web": "web/src/lib/token-box.ts"
     },
@@ -492,7 +492,7 @@
       "web": "web/src/lib/live.ts"
     },
     {
-      "rule": "claude token box (c copies claude setup-token, r checks again, paste only, enter stores, esc closes; no field on another computer's board)",
+      "rule": "claude token box (c copies claude setup-token, r checks again, paste only (it drops whitespace and box-drawing characters, as does the server), enter stores, esc closes; no field on another computer's board)",
       "rust": "src/tui/claude_token_box.rs",
       "web": "web/src/lib/claude-token-box.ts"
     },
