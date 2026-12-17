@@ -677,7 +677,11 @@ impl<T: OshTransport> Runner<T> {
                         blurb: vec![format!(
                             "Stops asking for {ids} (T adds {it} back) and queues the waiting \
                              tickets again; the agents work without {it}.",
-                            it = if f.left_out().len() == 1 { "it" } else { "them" },
+                            it = if f.left_out().len() == 1 {
+                                "it"
+                            } else {
+                                "them"
+                            },
                         )],
                         keeps: vec![format!("{sandbox} as it is")],
                         loses: vec![],

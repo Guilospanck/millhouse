@@ -13,7 +13,7 @@ use crate::tui::forms::{
     ProjectForm, SHOWN, TOOLCHAINS_HELP, TicketField, TicketForm, ToolchainPick, VISIBILITY_NOTE,
     context_name, priority_name, template_help,
 };
-use crate::tui::image_box::{ImageBox, Phase as ImagePhase};
+use crate::tui::image_box::{ImageBox, Phase as ImagePhase, Sty, wrap_line};
 use crate::tui::input::{keys, newline_key};
 use crate::tui::line_input::{CURSOR, LineInput, width};
 use crate::tui::remove_box::{RemoveBox, RemoveState};
@@ -155,7 +155,7 @@ fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
             b.title(),
             image_lines(
                 b,
-                text_w(f.area()),
+                image_text_w(f.area()),
                 f.area().height.saturating_sub(4) as usize,
             ),
         ),
@@ -172,13 +172,13 @@ fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
     let area = f.area();
     // A line wider than the box is broken into rows, never cut (the key list and the jump
     // box's rows are shortened with a `…` instead).
-    let lines = if matches!(o, Overlay::Keys | Overlay::Jump(_)) {
+    let lines = if matches!(o, Overlay::Keys | Overlay::Jump(_) | Overlay::Image(_)) {
         lines
     } else {
         reflow_all(lines, text_w(area))
     };
     // the key list has long lines
-    let w = if matches!(o, Overlay::Keys) {
+    let w = if matches!(o, Overlay::Keys | Overlay::Image(_)) {
         area.width.saturating_sub(4).clamp(1, 96)
     } else {
         box_w(area)
@@ -200,6 +200,8 @@ fn draw_box(f: &mut Frame, app: &App, o: &Overlay) {
             theme::bold(theme::BRIGHT),
         ));
     let block = match o {
+        // one column of air inside the frame (the text is wrapped to `image_text_w`)
+        Overlay::Image(_) => block.padding(ratatui::widgets::Padding::horizontal(1)),
         Overlay::Jump(j) => {
             let (up, down) = jump_more(app, j);
             let mut b = block;
@@ -523,15 +525,37 @@ fn claude_token_lines(b: &ClaudeTokenBox, app: &App, w: usize) -> Vec<Line<'stat
     v
 }
 
-/// The image box: the preview's lines from `b.scroll` on, as many as `room` leaves after
-/// the error, the progress and the key line, which always show.
+/// The width of the image box's text: its box (up to 96 columns) less the frame and a column
+/// of air on each side.
+fn image_text_w(area: Rect) -> usize {
+    area.width
+        .saturating_sub(4)
+        .clamp(1, 96)
+        .saturating_sub(4)
+        .max(1) as usize
+}
+
+/// How a piece of the image box's text is drawn.
+fn image_style(s: Sty) -> ratatui::style::Style {
+    match s {
+        Sty::Text => theme::text(),
+        Sty::Bright => theme::bold(theme::BRIGHT),
+        Sty::Faint => theme::faint(),
+        Sty::Failed => theme::fg(theme::FAILED),
+        Sty::Keyword => theme::bold(theme::YOU),
+        Sty::Str => theme::fg(theme::CODE),
+    }
+}
+
+/// The image box: the box's text, wrapped, from `b.scroll` on, as many rows as `room` leaves
+/// after the error, the progress and the key line, which always show.
 fn image_lines(b: &ImageBox, w: usize, room: usize) -> Vec<Line<'static>> {
     let mut foot: Vec<Line<'static>> = Vec::new();
     if let Some(e) = &b.error {
         foot.extend(rows(e, w, "", theme::fg(theme::FAILED)));
     }
     match &b.phase {
-        ImagePhase::Choosing => foot.push(keys_line(&b.hint())),
+        ImagePhase::Choosing => foot.extend(keys_lines(&b.hint(), w)),
         ImagePhase::Armed { .. } => {
             for l in b.armed_lines() {
                 let style = if l.starts_with("> ") {
@@ -541,7 +565,7 @@ fn image_lines(b: &ImageBox, w: usize, room: usize) -> Vec<Line<'static>> {
                 };
                 foot.extend(rows(&l, w, "  ", style));
             }
-            foot.push(keys_line(&b.hint()));
+            foot.extend(keys_lines(&b.hint(), w));
         }
         ImagePhase::Sending(a) => foot.push(Line::styled(format!("sending {a}…"), theme::faint())),
         ImagePhase::Sent(lines) => {
@@ -553,22 +577,23 @@ fn image_lines(b: &ImageBox, w: usize, room: usize) -> Vec<Line<'static>> {
             foot.push(keys_line("any key closes"));
         }
     }
-    let mut body: Vec<Line<'static>> = Vec::new();
-    for l in b.lines() {
-        let style = if l.starts_with("  loses:") || l.starts_with("osh refused") {
-            theme::fg(theme::FAILED)
-        } else if l.starts_with("  ") {
-            theme::text()
-        } else if l.starts_with("note:") {
-            theme::faint()
-        } else {
-            theme::bold(theme::BRIGHT)
-        };
-        body.extend(rows(&l, w, "    ", style));
-    }
-    let room = room.saturating_sub(foot.len()).max(1);
+    let body: Vec<Line<'static>> = b
+        .body()
+        .iter()
+        .flat_map(|l| wrap_line(l, w))
+        .map(|row| {
+            Line::from(
+                row.into_iter()
+                    .map(|(s, t)| Span::styled(t, image_style(s)))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    // a blank row sets the keys apart
+    let room = room.saturating_sub(foot.len() + 1).max(1);
     let top = b.scroll.min(body.len().saturating_sub(room));
     let mut v: Vec<Line<'static>> = body.into_iter().skip(top).take(room).collect();
+    v.push(Line::raw(""));
     v.extend(foot);
     v
 }
@@ -1914,50 +1939,315 @@ mod tests {
         assert!(s.contains("b new image · any other key closes"), "{s}");
     }
 
-    #[test]
-    fn image_box_shows_the_dockerfile_the_answers_and_the_keys_and_scrolls() {
-        use crate::tui::image_box::ImageBox;
+    /// The preview of a project `tessera` that needs Rust (the server's own texts).
+    fn tessera(exists: bool) -> crate::tui::image_box::ImageBox {
+        let mut choices = vec![];
+        if exists {
+            choices.push(serde_json::json!({"answer": "build and move", "key": "y",
+                "steps": ["build the image mh-tc-85b2fe00:latest (downloads a lot)",
+                          "stop every agent of mh-p-tessera (none runs now); its open sessions close"],
+                "blurb": ["Builds a new sandbox image with a C compiler (downloads a lot). Stops the agents of mh-p-tessera, moves its home into mh-p-tessera made again from it, and starts them again.",
+                          "Tickets, worktrees and conversations come along; the waiting tickets are queued again."],
+                "keeps": ["questions waiting for you"],
+                "loses": ["anything installed outside /sandbox in mh-p-tessera (system packages, /tmp)"]}));
+            choices.push(serde_json::json!({"answer": "delete and recreate", "key": "d",
+                "steps": ["build the image mh-tc-85b2fe00:latest (downloads a lot)", "delete mh-p-tessera"],
+                "blurb": ["Builds a new sandbox image with a C compiler (downloads a lot). Deletes mh-p-tessera with everything in it, then queues the waiting tickets again.",
+                          "The next run creates mh-p-tessera from it."],
+                "keeps": ["branches already pushed and their pull requests"],
+                "loses": ["everything in /sandbox of mh-p-tessera: the clone of tessera, every ticket's worktree and unpushed branch"]}));
+        } else {
+            choices.push(serde_json::json!({"answer": "build", "key": "y",
+                "steps": ["build the image mh-tc-85b2fe00:latest (downloads a lot)",
+                          "write mh-tc-85b2fe00:latest as the image of tessera",
+                          "queue the tickets that waited for it again",
+                          "the first run creates mh-p-tessera from mh-tc-85b2fe00:latest"],
+                "blurb": ["Builds a new sandbox image with a C compiler (downloads a lot). Then queues the waiting tickets again.",
+                          "The first run creates mh-p-tessera from it."],
+                "keeps": ["the old image claude-code:latest (other sandboxes may use it)"], "loses": []}));
+        }
+        choices.push(serde_json::json!({"answer": "run without it", "key": "n",
+            "steps": ["stop asking for rust: it goes on the ignored list of tessera (T adds it back)",
+                      "queue the tickets that waited for it again; the agents work without rust"],
+            "blurb": ["Stops asking for rust (T adds it back) and queues the waiting tickets again; the agents work without it."],
+            "keeps": ["mh-p-tessera as it is"], "loses": []}));
         let v = serde_json::json!({
-            "project": "bob", "sandbox": "mh-p-bob", "sandbox_exists": true,
+            "project": "tessera", "sandbox": "mh-p-tessera", "sandbox_exists": exists,
+            "summary": "tessera's agents need Rust. Rust needs a C compiler, which the standard sandbox does not have.",
             "needs": [{"id": "rust", "why": "cargo needs a C linker (cc), which needs root"}],
-            "tag": "mh-tc-1:latest", "base": "claude-code:latest", "built": false,
-            "dockerfile": "FROM claude-code:latest\nUSER root\nUSER node\n",
-            "verify": ["cc --version"], "notes": [],
-            "choices": [{"answer": "delete and recreate", "key": "d", "steps": ["delete mh-p-bob"],
-                         "keeps": [], "loses": ["everything in /sandbox of mh-p-bob"]}],
-            "confirm_code": "c0de1234",
+            "tag": "mh-tc-85b2fe00:latest", "base": "claude-code:latest", "built": false,
+            "dockerfile": "# millhouse: the toolchains c\nFROM claude-code:latest\nUSER root\nRUN apt-get update \\\n && apt-get install --yes --no-install-recommends build-essential cmake pkg-config \\\n && rm -rf /var/lib/apt/lists/*\nUSER node\n",
+            "verify": ["cc --version", "cmake --version"], "notes": [],
+            "choices": choices, "confirm_code": "c0de1234",
         });
-        let mut b = ImageBox::from_preview(&v).unwrap();
-        let s = screen(&Overlay::Image(b.clone()), 100, 40);
-        assert!(s.contains("new image for bob"), "{s}");
-        assert!(s.contains("FROM claude-code:latest"), "{s}");
-        assert!(s.contains("d Delete and recreate"), "{s}");
-        assert!(
-            s.contains("loses: everything in /sandbox of mh-p-bob"),
-            "{s}"
-        );
-        assert!(
-            s.contains("d delete and recreate · j/k scroll · esc closes"),
-            "{s}"
-        );
-        // Armed, the foot asks for the sandbox's name and shows what is typed.
-        let mut armed = b.clone();
+        crate::tui::image_box::ImageBox::from_preview(&v).unwrap()
+    }
+
+    fn image_screen(b: &crate::tui::image_box::ImageBox, w: u16, h: u16) -> String {
+        screen(&Overlay::Image(b.clone()), w, h)
+    }
+
+    /// The rows of a screen between the frame's sides, trimmed.
+    fn inside(s: &str) -> String {
+        s.lines()
+            .map(|l| l.trim_matches(|c: char| c == '│' || c.is_whitespace()))
+            .collect::<Vec<_>>()
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    fn image_box_no_sandbox_leads_with_the_decision_and_each_answer_in_plain_words() {
+        let b = tessera(false);
+        for w in [80, 100] {
+            let s = inside(&image_screen(&b, w, 40));
+            for want in [
+                "new image for tessera",
+                "tessera's agents need Rust. Rust needs a C compiler, which the standard",
+                "y Build",
+                "Builds a new sandbox image with a C compiler (downloads a lot). Then queues",
+                "The first run creates mh-p-tessera from it.",
+                "n Run without it",
+                "Stops asking for rust (T adds it back) and queues the waiting tickets",
+                "y build · n run without it · i details · j/k scroll · esc closes",
+            ] {
+                assert!(s.contains(want), "{w}: {want}\n{s}");
+            }
+            // the details are hidden until `i`
+            assert!(!s.contains("Dockerfile"), "{w}\n{s}");
+            assert!(!s.contains("cc --version"), "{w}\n{s}");
+        }
+    }
+
+    #[test]
+    fn image_box_grows_past_72_columns_on_a_wide_screen() {
+        let b = tessera(false);
+        let s = image_screen(&b, 120, 40);
+        let top = s.lines().find(|l| l.contains("new image for")).unwrap();
+        let width = top.trim().chars().count();
+        assert_eq!(width, 96, "{s}");
+        let s = image_screen(&b, 80, 40);
+        let top = s.lines().find(|l| l.contains("new image for")).unwrap();
+        assert_eq!(top.trim().chars().count(), 76, "{s}");
+    }
+
+    #[test]
+    fn image_box_details_open_in_place_with_the_dockerfile_highlighted_and_its_indent_kept() {
+        use crossterm::event::KeyCode;
+        let mut b = tessera(false);
+        b.key(crossterm::event::KeyEvent::new(
+            KeyCode::Char('i'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        for w in [80, 100] {
+            let s = image_screen(&b, w, 50);
+            let t = inside(&s);
+            for want in [
+                "image mh-tc-85b2fe00:latest (not built yet), from claude-code:latest",
+                "sandbox mh-p-tessera does not exist yet",
+                "checks cc --version ; cmake --version",
+                "# millhouse: the toolchains c",
+                "FROM claude-code:latest",
+                "1. build the image mh-tc-85b2fe00:latest (downloads a lot)",
+                "keeps: the old image claude-code:latest",
+                "y build · n run without it · i hide · j/k scroll · esc closes",
+            ] {
+                assert!(t.contains(want), "{w}: {want}\n{s}");
+            }
+            // the Dockerfile's own indent: the continuation line has one more space than
+            // the instruction above it
+            let col = |needle: &str| {
+                s.lines()
+                    .find(|l| l.contains(needle))
+                    .map(|l| l.chars().take_while(|c| !needle.starts_with(*c)).count())
+            };
+            let from = s.lines().find(|l| l.contains("FROM claude-code")).unwrap();
+            let and = s
+                .lines()
+                .find(|l| l.contains("&& apt-get update") || l.contains("&& apt-get install"))
+                .unwrap();
+            let lead = |l: &str| {
+                l.chars()
+                    .skip(1)
+                    .take_while(|c| *c == ' ' || *c == '│')
+                    .count()
+            };
+            assert_eq!(lead(and), lead(from) + 1, "{w}\n{s}");
+            let _ = col;
+        }
+        // `i` again hides them
+        b.key(crossterm::event::KeyEvent::new(
+            KeyCode::Char('i'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(!image_screen(&b, 100, 40).contains("Dockerfile"));
+    }
+
+    #[test]
+    fn image_box_colours_the_dockerfile_from_the_theme() {
+        let mut b = tessera(false);
+        b.details = true;
+        let mut term = Terminal::new(TestBackend::new(100, 50)).unwrap();
+        term.draw(|f| {
+            draw(f, &App::new(), &Overlay::Image(b.clone()));
+        })
+        .unwrap();
+        let buf = term.backend().buffer().clone();
+        let find = |word: &str| -> (u16, u16) {
+            for y in 0..50u16 {
+                let row: String = (0..100u16)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect();
+                if let Some(i) = row.find(word) {
+                    return (row[..i].chars().count() as u16, y);
+                }
+            }
+            panic!("{word}");
+        };
+        let (x, y) = find("FROM claude-code");
+        let kw = &buf[(x, y)];
+        assert_eq!(kw.fg, theme::paint(theme::YOU));
+        assert!(kw.modifier.contains(ratatui::style::Modifier::BOLD));
+        assert_eq!(buf[(x + 5, y)].fg, theme::paint(theme::TEXT));
+        let (x, y) = find("# millhouse");
+        assert_eq!(buf[(x, y)].fg, theme::paint(theme::FAINT));
+        let (x, y) = find("&& apt-get install");
+        assert_eq!(buf[(x, y)].fg, theme::paint(theme::FAINT));
+        assert_eq!(buf[(x + 3, y)].fg, theme::paint(theme::TEXT));
+    }
+
+    #[test]
+    fn image_box_sandbox_exists_offers_three_answers_and_shows_what_each_loses_in_the_failed_colour()
+     {
+        let b = tessera(true);
+        for w in [80, 100] {
+            let s = image_screen(&b, w, 50);
+            let t = inside(&s);
+            for want in [
+                "y Build and move",
+                "Tickets, worktrees and conversations come along; the waiting tickets are",
+                "d Delete and recreate",
+                "The next run creates mh-p-tessera from it.",
+                "loses: anything installed outside /sandbox in mh-p-tessera",
+                "loses: everything in /sandbox of mh-p-tessera",
+                "n Run without it",
+            ] {
+                assert!(t.contains(want), "{w}: {want}\n{s}");
+            }
+            assert!(
+                t.contains(
+                    "y build and move · d delete and recreate · n run without it · i details"
+                ),
+                "{w}\n{s}"
+            );
+        }
+        let mut term = Terminal::new(TestBackend::new(100, 50)).unwrap();
+        term.draw(|f| {
+            draw(f, &App::new(), &Overlay::Image(b.clone()));
+        })
+        .unwrap();
+        let buf = term.backend().buffer().clone();
+        let row = (0..50u16)
+            .find(|y| {
+                (0..100u16)
+                    .map(|x| buf[(x, *y)].symbol().to_string())
+                    .collect::<String>()
+                    .contains("loses: everything")
+            })
+            .unwrap();
+        let x = (0..100u16)
+            .find(|x| buf[(*x, row)].symbol() == "l" && buf[(*x + 1, row)].symbol() == "o")
+            .unwrap();
+        assert_eq!(buf[(x, row)].fg, theme::paint(theme::FAILED));
+    }
+
+    #[test]
+    fn image_box_armed_delete_asks_for_the_typed_name() {
+        let mut armed = tessera(true);
         armed.phase = crate::tui::image_box::Phase::Armed {
             typed: "mh-p".into(),
             wrong: true,
         };
-        let s = screen(&Overlay::Image(armed), 100, 40);
-        assert!(s.contains("type mh-p-bob and enter to delete it:"), "{s}");
-        assert!(s.contains("> mh-p"), "{s}");
-        assert!(s.contains("that is not mh-p-bob"), "{s}");
-        assert!(s.contains("type the sandbox's name · esc goes back"), "{s}");
-        // A short screen keeps the key line and scrolls the rest.
-        let s = screen(&Overlay::Image(b.clone()), 100, 10);
+        for w in [80, 100] {
+            let s = inside(&image_screen(&armed, w, 50));
+            assert!(
+                s.contains("type mh-p-tessera and enter to delete it:"),
+                "{s}"
+            );
+            assert!(s.contains("> mh-p"), "{s}");
+            assert!(s.contains("that is not mh-p-tessera"), "{s}");
+            assert!(s.contains("type the sandbox's name · esc goes back"), "{s}");
+            assert!(s.contains("loses: everything in /sandbox"), "{s}");
+        }
+    }
+
+    #[test]
+    fn image_box_a_move_that_stopped_work_running_and_an_error() {
+        let mut b = tessera(true);
+        b.choices.remove(1);
+        b.choices.remove(1);
+        b.work = crate::tui::image_box::work_line(&serde_json::json!({
+            "step": "import", "running": false, "image": "i",
+            "error": "the import failed: manifest differs"}));
+        b.work_failed = true;
+        let s = inside(&image_screen(&b, 100, 40));
+        assert!(
+            s.contains("stopped while unpacking the archive into the new sandbox: the import failed: manifest differs"),
+            "{s}"
+        );
+        // work running: the line says so
+        let mut r = tessera(false);
+        r.choices.clear();
+        r.work = crate::tui::image_box::work_line(&serde_json::json!({
+            "step": "build", "running": true, "image": "mh-tc-85b2fe00:latest"}));
+        for w in [80, 100] {
+            let s = inside(&image_screen(&r, w, 40));
+            assert!(
+                s.contains("building the image mh-tc-85b2fe00:latest…"),
+                "{s}"
+            );
+            assert!(!s.contains("no answer is open now"), "{s}");
+        }
+        // an error from a refused answer shows above the keys
+        let mut e = tessera(true);
+        e.error = Some("not now: bob/T-0002 uses mh-p-tessera".into());
+        let s = inside(&image_screen(&e, 100, 50));
+        assert!(s.contains("not now: bob/T-0002 uses mh-p-tessera"), "{s}");
         assert!(s.contains("esc closes"), "{s}");
-        assert!(s.contains("needs rust"), "{s}");
-        b.scroll = 3;
-        let s = screen(&Overlay::Image(b), 100, 10);
-        assert!(!s.contains("needs rust"), "{s}");
+    }
+
+    #[test]
+    fn image_box_an_older_server_without_summary_or_blurb_shows_today_s_texts() {
+        let v = serde_json::json!({
+            "project": "bob", "sandbox": "mh-p-bob", "sandbox_exists": false,
+            "needs": [{"id": "rust", "why": "cargo needs a C linker (cc), which needs root"}],
+            "tag": "t:latest", "base": "claude-code:latest", "built": false,
+            "dockerfile": "FROM claude-code:latest\n",
+            "verify": [], "notes": [],
+            "choices": [{"answer": "build", "key": "y", "steps": ["build the image t:latest"],
+                         "keeps": [], "loses": []}],
+            "confirm_code": "c0de1234",
+        });
+        let b = crate::tui::image_box::ImageBox::from_preview(&v).unwrap();
+        let s = inside(&image_screen(&b, 100, 30));
+        assert!(
+            s.contains("needs rust: cargo needs a C linker (cc), which needs root"),
+            "{s}"
+        );
+        assert!(s.contains("1. build the image t:latest"), "{s}");
+    }
+
+    #[test]
+    fn image_box_a_short_screen_keeps_the_keys_and_scrolls_the_rest() {
+        let mut b = tessera(true);
+        let s = image_screen(&b, 100, 12);
+        assert!(s.contains("esc closes"), "{s}");
+        assert!(s.contains("tessera's agents need Rust"), "{s}");
+        b.scroll = 5;
+        let s = image_screen(&b, 100, 12);
+        assert!(!s.contains("tessera's agents need Rust"), "{s}");
         assert!(s.contains("esc closes"), "{s}");
     }
 

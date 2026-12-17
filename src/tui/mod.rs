@@ -8,6 +8,7 @@ pub mod client;
 pub mod clipboard;
 pub mod computer_box;
 pub mod contexts_box;
+pub mod dockerfile;
 pub mod editor;
 pub mod exted;
 pub mod follow;
