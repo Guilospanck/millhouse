@@ -4,6 +4,7 @@ use super::editor::{Editor, EditorOut};
 use super::layout::{Layout, Part};
 use super::line_input::LineInput;
 use super::state::App;
+use crate::computers::this_computer;
 use crate::store::{NewTicket, TicketPatch};
 use crate::ticket::{Context, Priority, Status, Ticket};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -339,6 +340,8 @@ impl TicketForm {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProjectField {
+    /// The computer the project is made on (a choice, only while more than one is offered).
+    Computer,
     Name,
     Context,
     /// The clone URL of a context this computer's config does not have yet.
@@ -349,7 +352,8 @@ pub enum ProjectField {
     Toolchains,
 }
 
-const PROJECT_FIELDS: [ProjectField; 7] = [
+const PROJECT_FIELDS: [ProjectField; 8] = [
+    ProjectField::Computer,
     ProjectField::Name,
     ProjectField::Context,
     ProjectField::Template,
@@ -392,6 +396,13 @@ impl ToolchainPick {
 #[derive(Debug, Clone)]
 pub struct ProjectForm {
     pub error: Option<String>,
+    /// The computer the project is made on: one of `computers`.
+    pub computer: String,
+    /// The computers that can be reached now, to choose from; with one, it is only shown.
+    pub computers: Vec<String>,
+    /// The computer was changed: the contexts shown are another computer's, and the UI
+    /// loop asks for the new one's (it clears this).
+    pub computer_changed: bool,
     pub name: LineInput,
     pub context: Context,
     pub description: LineInput,
@@ -447,9 +458,30 @@ impl ProjectForm {
         }
     }
 
+    /// The form for a user who came from a project of `context` on computer `from`: it
+    /// starts on `from` when that is one of `offered` (else on this computer).
+    pub fn on_computer(context: Option<Context>, from: &str, offered: Vec<String>) -> ProjectForm {
+        let mut f = ProjectForm::in_context(context);
+        let here = this_computer();
+        let mut offered = offered;
+        if !offered.iter().any(|c| c == here) {
+            offered.insert(0, here.to_string());
+        }
+        f.computer = if offered.iter().any(|c| c == from) {
+            from.to_string()
+        } else {
+            here.to_string()
+        };
+        f.computers = offered;
+        f
+    }
+
     pub fn new() -> ProjectForm {
         ProjectForm {
             error: None,
+            computer: this_computer().to_string(),
+            computers: vec![this_computer().to_string()],
+            computer_changed: false,
             name: LineInput::new(),
             context: Context::Personal,
             description: LineInput::new(),
@@ -491,6 +523,7 @@ impl ProjectForm {
         PROJECT_FIELDS
             .iter()
             .copied()
+            .filter(|f| *f != ProjectField::Computer || self.computers.len() > 1)
             .filter(|f| *f != ProjectField::Template || self.needs_template())
             .filter(|f| *f != ProjectField::Visibility || !self.adds_existing())
             .collect()
@@ -558,6 +591,23 @@ impl ProjectForm {
             _ => match self.focus {
                 ProjectField::Name => {
                     type_text(&mut self.name, k);
+                }
+                ProjectField::Computer => {
+                    if let Some(fw) = is_cycle_key(k) {
+                        let at = self
+                            .computers
+                            .iter()
+                            .position(|c| *c == self.computer)
+                            .unwrap_or(0);
+                        let n = self.computers.len();
+                        self.computer = self.computers
+                            [if fw { (at + 1) % n } else { (at + n - 1) % n }]
+                        .clone();
+                        // the other computer has its own contexts: ask it again
+                        self.known = None;
+                        self.template = LineInput::new();
+                        self.computer_changed = true;
+                    }
                 }
                 ProjectField::Template => {
                     type_text(&mut self.template, k);

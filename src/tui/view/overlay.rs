@@ -982,14 +982,25 @@ fn faint_wrapped(v: &mut Vec<Line<'static>>, text: &str, w: usize) {
 
 fn project_lines(p: &ProjectForm, w: usize) -> Vec<Line<'static>> {
     let at = |f| p.focus == f;
-    let mut v = vec![
+    let mut v = vec![];
+    if p.computers.len() > 1 {
+        v.push(field(
+            "computer",
+            format!("< {} >", p.computer),
+            at(ProjectField::Computer),
+        ));
+    } else {
+        // the only computer there is: plain text, nothing to choose
+        v.push(field_shown("computer", p.computer.clone(), false));
+    }
+    v.extend([
         text_field("name", &p.name, at(ProjectField::Name)),
         field(
             "context",
             format!("< {} >", context_name(p.context)),
             at(ProjectField::Context),
         ),
-    ];
+    ]);
     if let (true, Some(k)) = (p.needs_template(), &p.known) {
         v.push(text_field(
             "clone url",
@@ -1901,6 +1912,22 @@ mod tests {
             assert!(s.contains("[x] rust"), "{s}");
             assert!(s.contains("esc back"), "{s}");
         }
+    }
+
+    #[test]
+    fn the_computer_is_a_cycle_with_several_and_plain_text_with_one() {
+        let mut p = ProjectForm::new();
+        let s = screen(&Overlay::Project(p.clone()), 80, 30);
+        assert!(s.contains("computer"), "{s}");
+        assert!(s.contains(crate::computers::this_computer()), "{s}");
+        assert!(
+            !s.contains(&format!("< {} >", crate::computers::this_computer())),
+            "{s}"
+        );
+        p.computers.push("mini".into());
+        p.computer = "mini".into();
+        let s = screen(&Overlay::Project(p), 80, 30);
+        assert!(s.contains("< mini >"), "{s}");
     }
 
     #[test]

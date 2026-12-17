@@ -37,7 +37,7 @@
   import Agents from './lib/Agents.svelte'
   import { confirmDiscard, groupByStatus, safePrUrl } from './lib/board'
   import { latestWins } from './lib/latest'
-  import { contextOf, defaultProject, filterByProject } from './lib/projects'
+  import { contextOf, defaultComputer, defaultProject, filterByProject, reachableComputers } from './lib/projects'
   import { dialogFocus, giveFocus, onGiveBack, restoringFocus } from './lib/dialog-focus'
   import JumpBox from './lib/JumpBox.svelte'
   import KeysOverlay from './lib/KeysOverlay.svelte'
@@ -90,6 +90,8 @@
   let overview = $state<Summary[]>([])
   /** The board's projects are in (and its computer is on): the group of `shown` is drawn from the board. */
   let boardLoaded = $state(false)
+  /** The computers a new project can be made on now. */
+  const offered = $derived(reachableComputers(overview, here))
   const summaryOf = (name: string) => overview.find((s) => s.name === name)
   /** The board went off and its computer is not up again yet (`App::off`; see `bf.followLink`). */
   let wentOff = $state(false)
@@ -1684,10 +1686,17 @@
     name={newProjectName}
     context={contextOf(projects, projectFilter) ?? 'personal'}
     oncancel={() => (creatingProject = false)}
-    oncreated={(id) => {
+    computers={offered}
+    computer={defaultComputer(offered, shown, here)}
+    oncreated={(id, made) => {
       creatingProject = false
-      if (id) select(id)
-      load()
+      // the new project is shown under the computer it was made on, and selected
+      if (made.computer !== shown) showBoard(made.computer, made.project, id)
+      else {
+        changeProject(made.project, 'row')
+        if (id) select(id)
+        load()
+      }
     }}
   />
 {/if}

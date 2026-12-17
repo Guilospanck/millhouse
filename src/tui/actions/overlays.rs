@@ -391,7 +391,14 @@ impl<A: ApiLike> Actor<A> {
                 }
             },
             Overlay::Project(mut f) => match f.key(k) {
-                FormOut::None => ui.overlay = Some(Overlay::Project(f)),
+                FormOut::None => {
+                    if std::mem::take(&mut f.computer_changed) {
+                        // another computer, another config: its contexts
+                        let computer = f.computer.clone();
+                        ask(app, ui, Call::Contexts { computer });
+                    }
+                    ui.overlay = Some(Overlay::Project(f));
+                }
                 FormOut::Cancel => {}
                 FormOut::Submit => match f.payload() {
                     Err(m) => {
@@ -405,6 +412,7 @@ impl<A: ApiLike> Actor<A> {
                             body,
                             name: f.name.trim().to_string(),
                             context: f.new_context(),
+                            computer: f.computer.clone(),
                         });
                         ui.pending_project = Some(f);
                     }

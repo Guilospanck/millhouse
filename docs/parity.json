@@ -477,6 +477,11 @@
       "web": "web/src/lib/projects.ts"
     },
     {
+      "rule": "new project form computer: a choice of the computers reachable now (this one, connected, idle; not off, connecting or without a server), starting on the selection's computer, with one only text; the request and the contexts go to the chosen computer; the project is then selected under it",
+      "rust": "src/tui/forms.rs",
+      "web": "web/src/lib/projects.ts"
+    },
+    {
       "rule": "toolchains box",
       "rust": "src/tui/toolchains_box.rs",
       "web": "web/src/lib/toolchains.ts"

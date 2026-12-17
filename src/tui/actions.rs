@@ -372,6 +372,8 @@ pub enum Job {
         name: String,
         /// A context this computer's config lacks: its name and clone URL, written first.
         context: Option<(String, String)>,
+        /// The computer the project is made on, reached through this Mac's server.
+        computer: String,
     },
     /// `R`: refresh the Claude setup in a project's sandboxes; it can take minutes. A
     /// failed sandbox is also left as a comment on `ticket`.
@@ -493,8 +495,10 @@ pub enum Call {
         code: String,
         answer: String,
     },
-    /// This computer's contexts, for the new project form.
-    Contexts,
+    /// `computer`'s contexts, for the new project form (asked of that computer's own server).
+    Contexts {
+        computer: String,
+    },
     /// The contexts view: the same answer, for the box.
     ContextsBox,
     /// A context's table text, for the editor.
@@ -576,7 +580,7 @@ pub async fn run_call<A: ApiLike>(api: &A, call: &Call) -> Result<CallOk, ApiErr
             .image_confirm(project, code, answer)
             .await
             .map(CallOk::Value),
-        Call::Contexts | Call::ContextsBox => api.contexts().await.map(CallOk::Value),
+        Call::Contexts { .. } | Call::ContextsBox => api.contexts().await.map(CallOk::Value),
         Call::ContextText { name } => api.context(name).await.map(CallOk::Value),
         Call::SaveContext { name, text, .. } => {
             api.save_context(name, text).await.map(CallOk::Value)
@@ -607,6 +611,17 @@ async fn run_move<A: ApiLike>(api: &A, t: &Ticket, to: Status) -> Result<Ticket,
         (Status::Queued, _) => api.unqueue(&t.id).await,
         _ => api.set_status(&t.id, to).await,
     }
+}
+
+/// The computers a project can be made on now: this Mac and those the overview has linked or
+/// ready to link (not off, not connecting, no server running), in the overview's order.
+pub fn reachable_computers(app: &App) -> Vec<String> {
+    use crate::computers::overview::LinkState::{Connected, Idle, Local};
+    app.overview
+        .iter()
+        .filter(|s| matches!(s.state, Local | Connected | Idle))
+        .map(|s| s.name.clone())
+        .collect()
 }
 
 /// Ask for a call to the board's server; the UI loop runs it in a task.
@@ -748,9 +763,11 @@ pub fn called(
             }
             app.needs_reload = true;
         }
-        (Call::Contexts, r) => {
-            // The form may be gone or another overlay open by now: then nothing changes.
+        (Call::Contexts { computer }, r) => {
+            // The form may be gone, another overlay open or another computer chosen by
+            // now: then nothing changes.
             if let (Ok(CallOk::Value(v)), Some(Overlay::Project(f))) = (&r, ui.overlay.as_mut())
+                && f.computer == computer
                 && let Some(k) = ContextsKnown::from_value(v)
             {
                 f.set_known(k);
@@ -1200,6 +1217,7 @@ pub async fn run_api_job<A: ApiLike>(api: &A, job: &Job) -> Msg {
         body,
         name,
         context,
+        ..
     } = job
     else {
         return Msg::Done {
@@ -1311,9 +1329,20 @@ pub fn finish(
 ) {
     match (kind, result) {
         (DoneKind::Project, Ok(name)) => {
-            ui.pending_project = None;
+            let made_on = ui.pending_project.take().map(|f| f.computer);
             app.needs_reload = true;
             app.set_flash(format!("project {name} added"), now);
+            // the new project is shown under the computer it was made on, and selected
+            if let Some(computer) = made_on {
+                select::choose(
+                    app,
+                    BoardChoice {
+                        computer,
+                        project: Some(name),
+                        ticket: None,
+                    },
+                );
+            }
         }
         (DoneKind::Project, Err(m)) => match ui.pending_project.take() {
             Some(mut f) if ui.overlay.is_none() => {
@@ -1919,10 +1948,14 @@ impl<A: ApiLike> Actor<A> {
                 ui.overlay = Some(Overlay::RemoveComputer(RemoveComputerBox::new(&name)))
             }
             Action::NewProject => {
-                ui.overlay = Some(Overlay::Project(ProjectForm::in_context(
+                let f = ProjectForm::on_computer(
                     app.project.as_deref().and_then(|p| app.project_context(p)),
-                )));
-                ask(app, ui, Call::Contexts);
+                    &app.computer,
+                    reachable_computers(app),
+                );
+                let computer = f.computer.clone();
+                ui.overlay = Some(Overlay::Project(f));
+                ask(app, ui, Call::Contexts { computer });
             }
             Action::RemoveProject => {
                 let Some(p) = app.project.clone() else {

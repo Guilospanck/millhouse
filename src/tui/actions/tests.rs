@@ -4999,3 +4999,146 @@ async fn a_field_typed_in_place_is_saved_and_a_refusal_keeps_the_text_under_the_
         if input == "claude-code:latest!" && e == "image is empty")
     );
 }
+
+// ---- the new project form's computer
+
+#[tokio::test]
+async fn the_project_form_starts_on_the_computer_of_the_selection() {
+    let mut f = on_two();
+    f.app.computer = "mini".into();
+    f.key(KeyCode::Char('N')).await;
+    match &f.ui.overlay {
+        Some(Overlay::Project(p)) => {
+            assert_eq!(p.computer, "mini");
+            assert_eq!(p.computers, vec![crate::computers::this_computer(), "mini"]);
+        }
+        _ => panic!("form"),
+    }
+    // contexts are asked of that computer
+    assert!(matches!(
+        &f.ui.jobs[..],
+        [Job::Call { call: Call::Contexts { computer }, .. }] if computer == "mini"
+    ));
+    // nothing selected here: this computer
+    let mut f = on_two();
+    f.key(KeyCode::Char('N')).await;
+    match &f.ui.overlay {
+        Some(Overlay::Project(p)) => assert_eq!(p.computer, crate::computers::this_computer()),
+        _ => panic!("form"),
+    }
+}
+
+#[tokio::test]
+async fn an_unreachable_computer_is_not_offered() {
+    use crate::computers::overview::{LinkState, Summary};
+    let mut f = on_two();
+    for (n, s) in [
+        ("off", LinkState::Off),
+        ("down", LinkState::NotRunning),
+        ("slow", LinkState::Connecting),
+        ("idle", LinkState::Idle),
+    ] {
+        f.app.overview.push(Summary {
+            state: s,
+            ..Summary::idle(n)
+        });
+    }
+    // the board's own computer is off: the form starts on this one
+    f.app.computer = "off".into();
+    f.key(KeyCode::Char('N')).await;
+    match &f.ui.overlay {
+        Some(Overlay::Project(p)) => {
+            assert_eq!(
+                p.computers,
+                vec![crate::computers::this_computer(), "mini", "idle"]
+            );
+            assert_eq!(p.computer, crate::computers::this_computer());
+        }
+        _ => panic!("form"),
+    }
+}
+
+#[tokio::test]
+async fn the_computer_cycles_and_its_contexts_are_asked_again() {
+    let mut f = on_two();
+    f.key(KeyCode::Char('N')).await;
+    f.run_jobs().await;
+    one_context_server(&f);
+    match &mut f.ui.overlay {
+        Some(Overlay::Project(p)) => p.focus = crate::tui::forms::ProjectField::Computer,
+        _ => panic!("form"),
+    }
+    f.key(KeyCode::Right).await;
+    match &f.ui.overlay {
+        Some(Overlay::Project(p)) => {
+            assert_eq!(p.computer, "mini");
+            assert!(p.known.is_none(), "the old computer's contexts are dropped");
+        }
+        _ => panic!("form"),
+    }
+    assert!(matches!(
+        &f.ui.jobs[..],
+        [Job::Call { call: Call::Contexts { computer }, .. }] if computer == "mini"
+    ));
+    f.run_jobs().await;
+    match &f.ui.overlay {
+        Some(Overlay::Project(p)) => assert!(p.known.is_some()),
+        _ => panic!("form"),
+    }
+    // a reply for a computer the form left is ignored
+    let stale = Call::Contexts {
+        computer: crate::computers::this_computer().into(),
+    };
+    let r = run_call(&&f.fake, &stale).await;
+    let gen_now = f.app.board_gen;
+    called(&mut f.app, &mut f.ui, stale, r, gen_now, f.now);
+    f.key(KeyCode::Left).await;
+    match &f.ui.overlay {
+        Some(Overlay::Project(p)) => assert_eq!(p.computer, crate::computers::this_computer()),
+        _ => panic!("form"),
+    }
+}
+
+#[tokio::test]
+async fn with_one_computer_the_field_is_text_and_not_a_stop() {
+    let mut f = fix();
+    f.layout.focus = Part::Left;
+    f.key(KeyCode::Char('N')).await;
+    match &mut f.ui.overlay {
+        Some(Overlay::Project(p)) => {
+            assert_eq!(p.computers.len(), 1);
+            p.focus = crate::tui::forms::ProjectField::Name;
+            p.key(crossterm::event::KeyEvent::from(KeyCode::Tab));
+            assert_eq!(
+                p.focus,
+                crate::tui::forms::ProjectField::Context,
+                "tab skips the computer"
+            );
+            p.key(crossterm::event::KeyEvent::from(KeyCode::BackTab));
+            p.key(crossterm::event::KeyEvent::from(KeyCode::BackTab));
+            assert_ne!(p.focus, crate::tui::forms::ProjectField::Computer);
+        }
+        _ => panic!("form"),
+    }
+}
+
+#[tokio::test]
+async fn a_saved_project_is_selected_under_its_computer() {
+    let mut f = on_two();
+    f.key(KeyCode::Char('N')).await;
+    match &mut f.ui.overlay {
+        Some(Overlay::Project(p)) => {
+            p.computer = "mini".into();
+            p.name = "app".into();
+            p.description = "d".into();
+        }
+        _ => panic!("form"),
+    }
+    f.key(KeyCode::Enter).await;
+    assert!(matches!(
+        &f.ui.jobs.last(),
+        Some(Job::Project { computer, .. }) if computer == "mini"
+    ));
+    f.run_jobs().await;
+    assert_eq!(f.app.board_request, Some(choice("mini", "app", None)));
+}

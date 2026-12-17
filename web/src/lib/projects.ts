@@ -1,4 +1,4 @@
-import type { Context, ContextsInfo, ExistingProject, NewProject, ProjectEntry, StatusCounts, TicketEntry } from './types'
+import type { Context, ContextsInfo, ExistingProject, NewProject, ProjectEntry, StatusCounts, Summary, TicketEntry } from './types'
 
 /** Entries of one project (exact name); with no name, all of them, broken ones included. */
 export function filterByProject(entries: TicketEntry[], name: string | null): TicketEntry[] {
@@ -114,4 +114,20 @@ export function templateError(t: string): string | null {
   if (v.split('{project}').length !== 2) return 'repo_url_template needs {project} once, where the project name goes'
   if (!/^(https?:\/\/|ssh:\/\/|git@)/.test(v)) return 'repo_url_template is a clone URL: https://..., ssh://... or git@host:...'
   return null
+}
+
+/**
+ * The computers a project can be made on now, in the overview's order (as the terminal app's
+ * `reachable_computers`): this computer, those linked and those that would link on use. One
+ * that is off, connecting or has no server running is not offered. This computer is always
+ * there, first.
+ */
+export function reachableComputers(overview: Summary[], here: string): string[] {
+  const names = overview.filter((s) => s.state === 'local' || s.state === 'connected' || s.state === 'idle').map((s) => s.name)
+  return names.includes(here) ? names : [here, ...names]
+}
+
+/** The computer the form starts on: the one shown when it is offered, else this one. */
+export function defaultComputer(offered: string[], shown: string, here: string): string {
+  return offered.includes(shown) ? shown : here
 }

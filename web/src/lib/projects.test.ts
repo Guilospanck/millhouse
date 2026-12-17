@@ -145,3 +145,28 @@ describe('new project toolchains', () => {
     expect(newProjectBody({ ...f, toolchains: togglePick([], 'zig', all) }).toolchains).toEqual(['zig'])
   })
 })
+
+import { defaultComputer, reachableComputers } from './projects'
+import type { Summary } from './types'
+
+describe('the new project form computer', () => {
+  const sum = (name: string, state: Summary['state']): Summary => ({ name, state, projects: [], agents: [] })
+  const here = 'this - me/Darwin'
+  const overview = [sum(here, 'local'), sum('mini', 'connected'), sum('off', 'off'), sum('down', 'not_running'), sum('slow', 'connecting'), sum('idle', 'idle')]
+
+  it('offers only the computers reachable now, this one first', () => {
+    expect(reachableComputers(overview, here)).toEqual([here, 'mini', 'idle'])
+    expect(reachableComputers([], here)).toEqual([here])
+    expect(reachableComputers([sum('mini', 'connected')], here)).toEqual([here, 'mini'])
+  })
+
+  it('starts on the computer of the selection, else on this one', () => {
+    const offered = reachableComputers(overview, here)
+    expect(defaultComputer(offered, 'mini', here)).toBe('mini')
+    expect(defaultComputer(offered, 'off', here)).toBe(here)
+  })
+
+  it('is held equal to the terminal app (offered states, field, request)', () => {
+    expect(rustForms).toContain('ProjectField::Computer')
+  })
+})

@@ -14,17 +14,25 @@
     oncancel,
     name: initialName = '',
     context: initialContext = 'personal',
+    computers,
+    computer: initialComputer,
   }: {
-    oncreated: (ticketId: string | null) => void
+    /** The project's name and the computer it was made on, to show it there. */
+    oncreated: (ticketId: string | null, made: { computer: string; project: string }) => void
     oncancel: () => void
     /** Pre-fills the name field (from the picker's `+ new project` row). */
     name?: string
     /** The context to start on: the one of the project the user came from. */
     context?: Context
+    /** The computers that can be reached now; with one, the field is only text. */
+    computers: string[]
+    /** The computer to start on: the one of the selection. */
+    computer: string
   } = $props()
 
   let name = $state(untrack(() => initialName))
   let context = $state<Context>(untrack(() => initialContext))
+  let computer = $state(untrack(() => initialComputer))
   let description = $state('')
   let isPublic = $state(false)
   let repoUrl = $state('')
@@ -34,19 +42,27 @@
   /** The clone URL of a context the config lacks. */
   let template = $state('')
   const asks = $derived(needsTemplate(info, context))
+  // the contexts are the chosen computer's; ask again when it changes (a late answer of the one left is dropped)
   $effect(() => {
-    getContexts().then((i) => (info = i)).catch(() => {})
+    const c = computer
+    info = null
+    template = ''
+    getContexts(c)
+      .then((i) => {
+        if (c === computer) info = i
+      })
+      .catch(() => {})
   })
   $effect(() => {
     if (asks && template === '' && info) template = info.default_template
   })
   let busy = $state(false)
   let error = $state<string | null>(null)
-  let reply = $state<{ lines: string[]; ticketId: string | null } | null>(null)
+  let reply = $state<{ lines: string[]; ticketId: string | null; computer: string; project: string } | null>(null)
 
   const dirty = $derived(name !== '' || description !== '' || repoUrl !== '' || toolchains.length > 0 || isPublic)
   const cancel = () => {
-    if (reply) oncreated(reply.ticketId)
+    if (reply) oncreated(reply.ticketId, { computer: reply.computer, project: reply.project })
     else if (confirmDiscard(dirty)) oncancel()
   }
   /** As in the terminal app's form: a repository adds that existing one; none creates a new repository. */
@@ -68,18 +84,20 @@
     try {
       // a context the config lacks is written first; the server uses it at once
       if (asks) {
-        await addContext(context, template.trim())
+        await addContext(context, template.trim(), computer)
         if (info) info = { ...info, contexts: [...info.contexts, context] }
       }
       if (!existing) {
-        const r = await createProject(newProjectBody({ name, context, description, isPublic, toolchains }))
+        const r = await createProject(newProjectBody({ name, context, description, isPublic, toolchains }), computer)
         reply = {
           lines: [`Created ${r.repo_url}.`, `Ticket ${r.ticket_id} was added. Clone it with:`, r.clone_command],
           ticketId: r.ticket_id,
+          computer,
+          project: name.trim(),
         }
       } else {
-        const r = await addProject(existingProjectBody({ name, context, repoUrl, description, toolchains }))
-        reply = { lines: [r.note ?? `Added ${r.project.name}.`], ticketId: null }
+        const r = await addProject(existingProjectBody({ name, context, repoUrl, description, toolchains }), computer)
+        reply = { lines: [r.note ?? `Added ${r.project.name}.`], ticketId: null, computer, project: r.project.name }
       }
     } catch (err) {
       error = err instanceof Error ? err.message : String(err)
@@ -105,6 +123,11 @@
           <span class="btns"><button type="button" class="btn go" onclick={cancel}>close <span class="k">esc</span></button></span>
         </div>
       {:else}
+        {#if computers.length > 1}
+          <div class="row"><span class="lab">computer</span><Cycle values={computers} value={computer} label="Computer" onchange={(v) => (computer = v)} /></div>
+        {:else}
+          <div class="row"><span class="lab">computer</span><span>{computer}</span></div>
+        {/if}
         <label class="row"><span class="lab">name</span><input class="fld" bind:value={name} required /></label>
         <div class="row"><span class="lab">context</span><Cycle values={['personal', 'work']} value={context} label="Context" onchange={(v) => (context = v as Context)} /></div>
         {#if asks && info}

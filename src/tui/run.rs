@@ -528,14 +528,23 @@ pub fn switch_board(
     api
 }
 
-/// The server `call` goes to: the board's (`board`), except a playbook's save, which goes
-/// to the playbook's own computer through this Mac's server (`base`), even when the board
-/// moved to another computer while the editor was open.
+/// The server `call` goes to: the board's (`board`), except a playbook's or context's save and
+/// the contexts the project form asks for, which go to their own computer through this Mac's
+/// server (`base`), even when the board moved to another computer meanwhile.
 fn api_for(call: &Call, board: &Api, base: &Api) -> Api {
     match call {
-        Call::SavePlaybook { computer, .. } | Call::SaveContext { computer, .. } => {
-            base.for_computer(computer)
-        }
+        Call::SavePlaybook { computer, .. }
+        | Call::SaveContext { computer, .. }
+        | Call::Contexts { computer } => base.for_computer(computer),
+        _ => board.clone(),
+    }
+}
+
+/// The server a background job goes to: the board's, except a new project, which is made on
+/// the computer the form chose, through this Mac's server (`base`).
+fn job_api(job: &Job, board: &Api, base: &Api) -> Api {
+    match job {
+        Job::Project { computer, .. } => base.for_computer(computer),
         _ => board.clone(),
     }
 }
@@ -1224,7 +1233,8 @@ async fn event_loop(
                 });
                 continue;
             }
-            spawn_job(api.clone(), job, tx.clone());
+            // a new project is made on the computer the form chose
+            spawn_job(job_api(&job, &api, &base), job, tx.clone());
         }
         let now = Instant::now();
         let mut reloaded = false;
@@ -1613,6 +1623,34 @@ mod tests {
         };
         let on_mini = base.for_computer("mini");
         assert_eq!(api_for(&other, &on_mini, &base).computer(), Some("mini"));
+    }
+
+    #[test]
+    fn a_new_project_is_made_on_the_chosen_computer() {
+        let base = Api::new(1, "t".into());
+        let on_mini = base.for_computer("mini");
+        let make = |computer: &str| Job::Project {
+            existing: false,
+            body: serde_json::json!({}),
+            name: "app".into(),
+            context: None,
+            computer: computer.into(),
+        };
+        // the board shows mini; the form chose this Mac, and the other way round
+        assert_eq!(
+            job_api(&make(this_computer()), &on_mini, &base).computer(),
+            None
+        );
+        let board = base.for_computer(this_computer());
+        assert_eq!(
+            job_api(&make("mini"), &board, &base).computer(),
+            Some("mini")
+        );
+        let other = Job::RemoveProject {
+            project: "x".into(),
+            code: "c".into(),
+        };
+        assert_eq!(job_api(&other, &on_mini, &base).computer(), Some("mini"));
     }
 
     #[test]

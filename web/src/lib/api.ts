@@ -1,4 +1,4 @@
-import { apiPath, currentComputer } from './computer'
+import { apiPath, currentComputer, thisComputer } from './computer'
 import { ticketPath } from './ids'
 import { touch } from './own'
 import { getToken } from './token'
@@ -11,12 +11,17 @@ export class ApiError extends Error {
   }
 }
 
-async function request(path: string, init: RequestInit = {}): Promise<Response> {
+/** The computer a call goes to when it is not the one shown: this computer's name is `null` (no proxy). */
+function target(computer: string): string | null {
+  return computer === thisComputer() ? null : computer
+}
+
+async function request(path: string, init: RequestInit = {}, computer?: string | null): Promise<Response> {
   const token = getToken()
   if (!token) throw new Error('No access token. Open the URL printed by `millhouse serve`.')
   const headers = new Headers(init.headers)
   headers.set('Authorization', `Bearer ${token}`)
-  const res = await fetch(apiPath(path), { ...init, headers })
+  const res = await fetch(apiPath(path, computer), { ...init, headers })
   if (!res.ok) {
     let message = `${res.status} ${res.statusText}`.trim()
     try {
@@ -30,16 +35,20 @@ async function request(path: string, init: RequestInit = {}): Promise<Response> 
   return res
 }
 
-async function json<T>(path: string, init: RequestInit = {}): Promise<T> {
-  return (await request(path, init)).json() as Promise<T>
+async function json<T>(path: string, init: RequestInit = {}, computer?: string | null): Promise<T> {
+  return (await request(path, init, computer)).json() as Promise<T>
 }
 
-function post<T>(path: string, body?: unknown): Promise<T> {
-  return json<T>(path, {
-    method: 'POST',
-    headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  })
+function post<T>(path: string, body?: unknown, computer?: string | null): Promise<T> {
+  return json<T>(
+    path,
+    {
+      method: 'POST',
+      headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    },
+    computer,
+  )
 }
 
 const enc = encodeURIComponent
@@ -47,11 +56,11 @@ const base = ticketPath
 
 export const listTickets = () => json<TicketEntry[]>('/api/tickets')
 export const listProjects = () => json<ProjectEntry[]>('/api/projects')
-/** This computer's contexts (for the new project form). */
-export const getContexts = () => json<ContextsInfo>('/api/contexts')
-/** Write `[contexts.<name>]` into this computer's config; the server uses it at once. */
-export const addContext = (name: string, repo_url_template: string) =>
-  post<{ name: string; repo_url_template: string }>('/api/contexts', { name, repo_url_template })
+/** The contexts of `computer` (for the new project form); with none named, of the one shown. */
+export const getContexts = (computer?: string) => json<ContextsInfo>('/api/contexts', {}, computer === undefined ? undefined : target(computer))
+/** Write `[contexts.<name>]` into `computer`'s config (the one shown when none is named); the server uses it at once. */
+export const addContext = (name: string, repo_url_template: string, computer?: string) =>
+  post<{ name: string; repo_url_template: string }>('/api/contexts', { name, repo_url_template }, computer === undefined ? undefined : target(computer))
 /** One context: its settings, the projects using it and its table's text. */
 export const getContext = (name: string) => json<ContextView>(`/api/contexts/${enc(name)}`)
 /** Replace the context's table with `text` (422 carries the check's reason). */
@@ -71,8 +80,11 @@ export const putContextField = (name: string, field: string, value: string | str
 /** Remove the context's table (the server refuses while a project uses it). */
 export const deleteContext = (name: string) =>
   json<{ removed: string }>(`/api/contexts/${enc(name)}`, { method: 'DELETE' })
-export const createProject = (p: NewProject) => post<CreatedProject>('/api/projects', p)
-export const addProject = (p: ExistingProject) => post<AddedProject>('/api/projects/existing', p)
+/** Make a project on `computer` (the one shown when none is named), through this server's proxy. */
+export const createProject = (p: NewProject, computer?: string) =>
+  post<CreatedProject>('/api/projects', p, computer === undefined ? undefined : target(computer))
+export const addProject = (p: ExistingProject, computer?: string) =>
+  post<AddedProject>('/api/projects/existing', p, computer === undefined ? undefined : target(computer))
 /** Store a project's GitHub token (trimmed); the answer lists the tickets queued. */
 export const storeGithubToken = (project: string, token: string) =>
   post<TokenStored>(`/api/projects/${enc(project)}/github-token`, { token: token.trim() })

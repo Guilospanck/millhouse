@@ -3,10 +3,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 vi.mock('./token', () => ({ getToken: () => 'tok' }))
 
 import {
-  answerTicket, checkClaudeToken, deleteContext, getContext, putContext, putContextField, getCostToday, storeClaudeToken, getPlan, getPlaybook, getUsage, handBack, paneImage, putPlaybook,
+  addContext, addProject, createProject, getContexts, answerTicket, checkClaudeToken, deleteContext, getContext, putContext, putContextField, getCostToday, storeClaudeToken, getPlan, getPlaybook, getUsage, handBack, paneImage, putPlaybook,
   queue, refreshAgentSetup, removalPreview, removeProject, setAskBefore, setStatus, unqueue,
 } from './api'
-import { chooseComputer } from './computer'
+import { chooseComputer, setThisComputer } from './computer'
 import { ticketPath } from './ids'
 import { touch, touched } from './own'
 
@@ -137,5 +137,32 @@ describe('api client', () => {
     } finally {
       chooseComputer(null)
     }
+  })
+})
+
+describe('the new project form talks to the computer it chose', () => {
+  it('goes through the proxy of that computer, whatever board is shown', async () => {
+    chooseComputer(null)
+    await createProject({ name: 'a', context: 'personal', description: 'd' }, 'mini')
+    expect(lastCall().url).toBe('/api/computers/mini/proxy/projects')
+    await addProject({ name: 'a', context: 'personal' }, 'mini')
+    expect(lastCall().url).toBe('/api/computers/mini/proxy/projects/existing')
+    await getContexts('mini')
+    expect(lastCall().url).toBe('/api/computers/mini/proxy/contexts')
+    await addContext('work', 'https://x/{project}.git', 'mini')
+    expect(lastCall().url).toBe('/api/computers/mini/proxy/contexts')
+  })
+
+  it('goes straight to this server for this computer, even while another board is shown', async () => {
+    setThisComputer('this - me/Darwin')
+    chooseComputer('mini')
+    await createProject({ name: 'a', context: 'personal', description: 'd' }, 'this - me/Darwin')
+    expect(lastCall().url).toBe('/api/projects')
+    await getContexts('this - me/Darwin')
+    expect(lastCall().url).toBe('/api/contexts')
+    // none named: the board shown
+    await getContexts()
+    expect(lastCall().url).toBe('/api/computers/mini/proxy/contexts')
+    chooseComputer(null)
   })
 })
