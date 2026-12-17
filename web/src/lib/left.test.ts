@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import app from '../App.svelte?raw'
 import list from './ProjectList.svelte?raw'
-import { dotTone, groupNote, groupRows, leftRows, projectHint, rowKey, stepLeft, walkGroups, type BoardData } from './left'
+import { boardTitleParts, dotTone, groupNote, groupRows, leftRows, projectHint, rowKey, stepLeft, walkGroups, type BoardData } from './left'
 import type { ProjectEntry, RunnerStatus, Status, Summary, Ticket } from './types'
 import { setThisComputer } from './computer'
 
@@ -197,5 +197,33 @@ describe('the left part has no rows the terminal app lacks', () => {
     }
     expect(list).not.toContain('onnew')
     expect(Object.keys(import.meta.glob('./Computers.svelte'))).toEqual([])
+  })
+})
+
+describe('which computer holds the selected project', () => {
+  const mini = sum('mini', 'connected', { projects: [{ name: 'api', needs_you: 0, working: 0, blocked: 0, context: 'work' }] })
+  const here = sum(HERE, 'local', { projects: [{ name: 'a', needs_you: 0, working: 0, blocked: 0 }] })
+  it('marks only the header of the selected project\'s computer, and follows the selection', () => {
+    const b = board([proj('a', { context: 'personal' } as Partial<ProjectEntry>)], [])
+    const holds = (computer: string, project: string | null) =>
+      groupRows([here, mini], b, { computer, project, ticket: null }).map((g) => g.holds)
+    expect(holds(HERE, 'a')).toEqual([true, false])
+    expect(holds('mini', 'api')).toEqual([false, true])
+    expect(holds('mini', null)).toEqual([false, false])
+    expect(list).toContain('class:holds={g.holds}')
+    expect(list).toContain("g.holds ? '▸' : ''")
+  })
+  it('shows every project\'s context, from the board entry or the summary', () => {
+    const b = board([proj('a', { context: 'personal' } as Partial<ProjectEntry>)], [])
+    const g = groupRows([here, mini], b, { computer: HERE, project: null, ticket: null })
+    expect(g[0].rows[0].context).toBe('personal')
+    expect(g[1].rows[0].context).toBe('work')
+    expect(list).toContain('contextColor(r.context)')
+  })
+  it('titles the board with the computer (`this` for this one) and the project', () => {
+    expect(boardTitleParts(HERE, 'a')).toEqual({ computer: 'this', project: 'a' })
+    expect(boardTitleParts('mini', 'api')).toEqual({ computer: 'mini', project: 'api' })
+    expect(boardTitleParts('mini', null)).toBeNull()
+    expect(app).toContain('subTail={boardTitleParts(shown, projectFilter)?.project}')
   })
 })

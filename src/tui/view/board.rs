@@ -66,22 +66,39 @@ const MIN_COL: u16 = 8;
 /// The order lanes get a column as the board widens: done before backlog.
 const LANE_PRIORITY: [usize; 6] = [0, 1, 2, 3, 5, 4];
 
+/// `board · <computer> / <project>`: this computer is `this`. When the width is short the
+/// computer part is ellipsized first (down to 4 cells), then the project's.
+fn board_title(app: &App, width: u16) -> String {
+    let Some(p) = app.project.as_deref() else {
+        return "board".to_string();
+    };
+    let computer = if app.computer == crate::computers::this_computer() {
+        "this"
+    } else {
+        app.computer.as_str()
+    };
+    // " " + title + " " and the corners, plus room for the hide key.
+    let room = (width as usize).saturating_sub(10);
+    let fixed = "board · ".chars().count() + " / ".chars().count();
+    let (c, p) = (computer.chars().count(), p.chars().count());
+    let c_room = room.saturating_sub(fixed + p).clamp(4.min(c), c);
+    let p_room = room.saturating_sub(fixed + c_room).max(1);
+    format!(
+        "board · {} / {}",
+        truncate(computer, c_room),
+        truncate(app.project.as_deref().unwrap_or(""), p_room)
+    )
+}
+
 pub fn draw(
     f: &mut Frame,
     hits: &mut HitMap,
     app: &App,
-    layout: &Layout,
+    _layout: &Layout,
     area: Rect,
     focused: bool,
 ) {
-    let name = if layout.visible(Part::Left) {
-        "board".to_string()
-    } else {
-        match &app.project {
-            Some(p) => format!("board · {p}"),
-            None => "board".to_string(),
-        }
-    };
+    let name = board_title(app, area.width);
     let inner = frame(f, hits, area, Part::Board, title(name), focused);
     if inner.width == 0 || inner.height == 0 {
         return;

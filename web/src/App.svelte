@@ -33,7 +33,7 @@
   import AddComputer from './lib/AddComputer.svelte'
   import RemoveComputer from './lib/RemoveComputer.svelte'
   import { chooseComputer, currentComputer, leaveShown, setThisComputer, thisComputer } from './lib/computer'
-  import { groupRows, rowKey, stepLeft, walkGroups } from './lib/left'
+  import { boardTitleParts, groupRows, rowKey, stepLeft, walkGroups } from './lib/left'
   import Agents from './lib/Agents.svelte'
   import { confirmDiscard, groupByStatus, safePrUrl } from './lib/board'
   import { latestWins } from './lib/latest'
@@ -1401,7 +1401,8 @@
     <Pane
       class="boardpane {overlay?.kind === 'playbook' ? 'tall' : ''} {grid.cells.board ? '' : 'off'}"
       title="board"
-      sub={visible(eff, 'projects') ? undefined : (projectFilter ?? undefined)}
+      sub={boardTitleParts(shown, projectFilter)?.computer}
+      subTail={boardTitleParts(shown, projectFilter)?.project}
       focused={focus === 'board'}
     >
       {#snippet right()}

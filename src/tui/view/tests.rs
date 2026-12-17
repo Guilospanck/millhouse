@@ -3540,12 +3540,12 @@ fn the_left_part_draws_a_group_per_computer() {
     assert_eq!(
         left_texts(&a),
         [
-            &format!("● {}  local", crate::computers::this_computer()),
+            &format!("  ● {}  local", crate::computers::this_computer()),
             "  W  web ●1",
-            "● mini  ssh",
+            "  ● mini  ssh",
             "  A  api ◉1",
             "    ◉ api/T-1  agent asks",
-            "● box  ssh needs a key",
+            "  ● box  ssh needs a key",
         ]
     );
     let rows = super::left::tree_rows(&a, 100);
@@ -3572,8 +3572,8 @@ fn an_off_computer_shows_no_projects() {
     a.overview.push(a.overview[0].clone());
     a.overview[3].name = "last".into();
     let t = left_texts(&a);
-    assert_eq!(t[5], "● box  off · seen 3h ago");
-    assert_eq!(t[6], "● last  local");
+    assert_eq!(t[5], "  ● box  off · seen 3h ago");
+    assert_eq!(t[6], "  ● last  local");
     assert!(!t.iter().any(|l| l.contains("no projects")));
 }
 
@@ -3601,7 +3601,7 @@ fn the_board_computer_keeps_its_sub_agents() {
     let t = left_texts(&a);
     assert_eq!(
         t[0],
-        format!("● {}  local", crate::computers::this_computer())
+        format!("▸ ● {}  local", crate::computers::this_computer())
     );
     assert!(t.iter().any(|l| l.contains("proj")), "{t:?}");
     assert!(t.iter().any(|l| l.contains("T-1  main")), "{t:?}");
@@ -3618,7 +3618,7 @@ fn before_the_first_overview_it_is_one_group_connecting() {
     let a = app(vec![]);
     assert_eq!(
         left_texts(&a)[0],
-        format!("● {}  connecting…", crate::computers::this_computer())
+        format!("▸ ● {}  connecting…", crate::computers::this_computer())
     );
 }
 
@@ -3762,4 +3762,84 @@ fn another_computers_projects_show_their_status() {
         "{rows:?}"
     );
     assert!(!rows.iter().any(|r| r.contains("builds it")), "{rows:?}");
+}
+
+#[test]
+fn the_header_of_the_computer_with_the_selected_project_is_marked() {
+    let mut a = group_app();
+    let names: Vec<String> = a.overview.iter().map(|s| s.name.clone()).collect();
+    let head = |a: &App, i: usize| left_texts(a).into_iter().find(|l| l.contains(&names[i]));
+    a.computer = names[1].clone();
+    a.project = Some("api".into());
+    let marked = |l: Option<String>| l.unwrap().starts_with("▸ ");
+    assert!(!marked(head(&a, 0)) && marked(head(&a, 1)));
+    a.computer = names[0].clone();
+    a.project = Some("web".into());
+    assert!(marked(head(&a, 0)) && !marked(head(&a, 1)));
+    // the name of the marked one is bold bright, the others' normal
+    let rows = super::left::tree_rows(&a, 100);
+    let name_style = |r: &Row| r.line.spans[2].style;
+    assert_eq!(name_style(&rows[0]), theme::bold(theme::BRIGHT));
+    assert_ne!(name_style(&rows[2]), theme::bold(theme::BRIGHT));
+}
+
+#[test]
+fn the_board_title_names_the_computer_and_project_at_each_width() {
+    let mut a = app(vec![]);
+    for (w, want) in [
+        (60, "board · this / proj"),
+        (80, "board · this / proj"),
+        (100, "board · this / proj"),
+    ] {
+        let (b, _) = render(&a, &zoom(Part::Board), w, 30);
+        assert!(row(&b, 0).contains(want), "{w}: {}", row(&b, 0));
+    }
+    a.computer = "lenovo-with-a-very-long-name".into();
+    a.project = Some("mill".into());
+    for w in [60u16, 80, 100] {
+        let (b, _) = render(&a, &zoom(Part::Board), w, 30);
+        let top = row(&b, 0);
+        assert!(
+            top.contains("board · lenovo") && top.contains("/ mill"),
+            "{w}: {top}"
+        );
+    }
+    let (b, _) = render(&a, &zoom(Part::Board), 36, 30);
+    assert!(
+        row(&b, 0).contains('…') && row(&b, 0).contains("/ mill"),
+        "{}",
+        row(&b, 0)
+    );
+}
+
+#[test]
+fn a_project_row_shows_its_context_in_its_colour_and_drops_it_when_narrow() {
+    let mut a = app(vec![]);
+    a.set_projects(vec![json!({"name": "proj", "context": "work"})]);
+    let rows = super::left::tree_rows(&a, 40);
+    let row = rows
+        .iter()
+        .find(|r| r.line.to_string().contains("proj"))
+        .unwrap();
+    assert_eq!(row.line.to_string(), "  P  proj work");
+    let tag = row
+        .line
+        .spans
+        .iter()
+        .find(|s| s.content == " work")
+        .unwrap();
+    assert_eq!(tag.style, theme::fg(theme::context_hex("work")));
+    let narrow = |w: usize| {
+        super::left::tree_rows(&a, w)
+            .iter()
+            .map(|r| r.line.to_string())
+            .find(|l| l.contains("proj"))
+            .unwrap()
+    };
+    assert_eq!(narrow(13), "  P  proj w");
+    assert_eq!(narrow(10), "  P  proj");
+    // another computer's summary carries it too
+    let mut b = group_app();
+    b.overview[1].projects[0].context = Some("personal".into());
+    assert!(left_texts(&b).iter().any(|l| l.contains("api personal")));
 }

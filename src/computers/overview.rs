@@ -163,6 +163,9 @@ pub struct ProjectSummary {
     /// `⚠ token expires in N days`, when 7 days or fewer are left.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_warn: Option<String>,
+    /// Its context (`personal`, `work`), as the project entry names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
 }
 
 /// One ticket an agent works on, waits on the owner for, or keeps a session of.
@@ -227,6 +230,7 @@ pub fn summarize(
                 image,
                 token_missing,
                 token_warn,
+                context: text(&p["context"]).filter(|c| !c.is_empty()),
             })
         })
         .collect();

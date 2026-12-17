@@ -5,6 +5,7 @@
     title,
     label,
     sub,
+    subTail,
     focused = false,
     tone = null,
     right,
@@ -15,6 +16,8 @@
     /** Accessible name when the shown title is only a glyph. */
     label?: string
     sub?: string
+    /** After `sub` and a slash; `sub` is what shrinks (ellipsis) first when the title is too wide. */
+    subTail?: string
     focused?: boolean
     tone?: 'needs' | null
     right?: Snippet
@@ -24,7 +27,7 @@
 </script>
 
 <section class="pane {extra}" class:on={focused} class:needs={tone === 'needs'} aria-label={label ?? title}>
-  <h2>{title}{#if sub}{' · ' + sub}{/if}</h2>
+  <h2 class:tail={!!subTail}>{#if subTail && sub}<span class="t">{title + ' · '}</span><span class="sh" title={sub}>{sub}</span><span class="t">{' / ' + subTail}</span>{:else}{title}{#if sub}{' · ' + sub}{/if}{/if}</h2>
   {#if right}<span class="fk">{@render right()}</span>{/if}
   {@render children()}
 </section>
@@ -56,6 +59,19 @@
     font-weight: 700;
     white-space: nowrap;
     z-index: 2;
+  }
+  h2.tail {
+    display: flex;
+    max-width: calc(100% - 4.5em - 18px);
+  }
+  h2 .t {
+    flex: none;
+  }
+  h2 .sh {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .pane.on > h2 {
     color: var(--bright);

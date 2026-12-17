@@ -484,6 +484,8 @@ export interface ProjectSummary {
   token_missing?: boolean
   /** `⚠ token expires in N days`, when 7 days or fewer are left. */
   token_warn?: string
+  /** Its context (`personal`, `work`). */
+  context?: string
 }
 
 /** One ticket an agent works on, waits on the owner for, or keeps a session of. */

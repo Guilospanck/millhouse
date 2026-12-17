@@ -6,7 +6,7 @@
   import { tick } from 'svelte'
   import { NEEDS_IMAGE_HINT } from './image-box'
   import { dotTone, type Group, type ProjectRow } from './left'
-  import { tileColor, tileLetter } from './theme'
+  import { contextColor, tileColor, tileLetter } from './theme'
   import { projectWhy, tokenForProject } from './token-box'
   import type { ProjectEntry } from './types'
 
@@ -122,7 +122,8 @@
         </button>
       {/each}
     {:else}
-      <button type="button" class="head" data-computer={g.name} title={g.note} onclick={() => oncomputer(g.name)}>
+      <button type="button" class="head" class:holds={g.holds} aria-current={g.holds ? 'true' : undefined} data-computer={g.name} title={g.note} onclick={() => oncomputer(g.name)}>
+        <span class="hmark" aria-hidden="true">{g.holds ? '▸' : ''}</span>
         <span class="dot {dotTone(g.state)}">●</span>
         <span class="hname" title={g.name}>{g.name}</span>
         <span class="note" class:off={!g.on}>{g.note}</span>
@@ -143,6 +144,7 @@
           >
             <span class="tile" style:background={tileColor(r.name)}>{tileLetter(r.name)}</span>
             <span class="name" title={r.name}>{r.name}</span>
+            {#if r.context}<span class="ctx" style:color={contextColor(r.context)}>{r.context}</span>{/if}
             {#if r.removing}<span class="faint">removing</span>{/if}
             {#each r.marks as m (m.glyph)}
               <span class="mark {m.tone}">{m.glyph}{m.n}</span>
@@ -227,11 +229,26 @@
     padding: 1px 4px;
     white-space: nowrap;
   }
-  .hname {
+  .hmark {
+    width: 1ch;
     color: var(--bright);
     font-weight: 700;
+  }
+  .hname {
+    color: var(--text);
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+  .holds .hname {
+    color: var(--bright);
+    font-weight: 700;
+  }
+  .ctx {
+    flex: 0 100 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .note {
     color: var(--faint);

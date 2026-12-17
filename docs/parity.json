@@ -442,7 +442,7 @@
       "web": "web/src/lib/computer.ts"
     },
     {
-      "rule": "left part (a group per computer with its state, projects, their agents, token rows; every project of every computer shows its status lines all the time - needs an image, image work, GitHub token needed, token expiry - and only the selected project adds the key hints, T then b builds it, t: set the GitHub token)",
+      "rule": "left part (a group per computer with its state, projects, their agents, token rows; every project of every computer shows its status lines all the time - needs an image, image work, GitHub token needed, token expiry - and only the selected project adds the key hints, T then b builds it, t: set the GitHub token; the header of the computer that holds the selected project has a ▸ and its name bold bright, the others are drawn normal; every project shows its context after its name in the context colour, shortened to its first letter and then dropped when the column is narrow, before the status marks)",
       "rust": "src/tui/view/left.rs",
       "web": "web/src/lib/left.ts"
     },
@@ -556,6 +556,11 @@
       "rule": "card of a ticket waiting for an image: 🧰 image before the reason",
       "rust": "src/tui/view/board.rs",
       "web": "web/src/lib/lanes.ts"
+    },
+    {
+      "rule": "board title names the computer and the project: board · <computer> / <project> (this computer shows as this; a narrow part ellipsizes the computer first)",
+      "rust": "src/tui/view/board.rs",
+      "web": "web/src/lib/left.ts"
     }
   ]
 }

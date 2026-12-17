@@ -62,10 +62,21 @@ pub(super) fn group_rows(app: &App, s: &Summary, now: OffsetDateTime, w: usize) 
         LinkState::Connecting | LinkState::Idle => theme::WORKING,
         LinkState::Off | LinkState::NotRunning => theme::FAILED,
     };
+    // The computer that holds the selected project: `▸` and its name bold bright; the
+    // others are drawn with a blank in its place and their name in normal text.
+    let holds = s.name == app.computer && app.project.is_some();
     let mut rows = vec![
         Row::new(Line::from(vec![
+            Span::styled(if holds { "▸ " } else { "  " }, theme::bold(theme::BRIGHT)),
             Span::styled("● ", theme::fg(dot)),
-            Span::styled(s.name.clone(), theme::bold(theme::BRIGHT)),
+            Span::styled(
+                s.name.clone(),
+                if holds {
+                    theme::bold(theme::BRIGHT)
+                } else {
+                    theme::text()
+                },
+            ),
             Span::styled(
                 format!("  {}", header_note(s, now)),
                 if off {
@@ -103,6 +114,7 @@ fn summary_rows(app: &App, s: &Summary, rows: &mut Vec<Row>, w: usize) {
         if p.token_blocked {
             spans.push(Span::styled(" 🔑 token", theme::fg(theme::NEEDS_YOU)));
         }
+        context_tag(&mut spans, p.context.as_deref(), w);
         rows.push(
             Row::new(Line::from(spans))
                 .hit(Hit::Project(s.name.clone(), p.name.clone()))
@@ -167,6 +179,32 @@ fn project_spans(name: &str, sel: bool) -> Vec<Span<'static>> {
             },
         ),
     ]
+}
+
+/// The context of a project of the board's computer, from its entry.
+fn entry_context(app: &App, name: &str) -> Option<String> {
+    app.projects
+        .iter()
+        .find(|p| p.get("name").and_then(Value::as_str) == Some(name))
+        .and_then(|p| p.get("context").and_then(Value::as_str))
+        .filter(|c| !c.is_empty())
+        .map(String::from)
+}
+
+/// The context's name, in its colour, right after the project's name (the third span
+/// after the tile). Narrow: the first letter alone, then nothing; the marks after it keep
+/// their room.
+fn context_tag(spans: &mut Vec<Span<'static>>, context: Option<&str>, w: usize) {
+    let Some(c) = context else { return };
+    let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+    let full = format!(" {c}");
+    let short: String = std::iter::once(' ').chain(c.chars().next()).collect();
+    let text = [full, short]
+        .into_iter()
+        .find(|t| used + t.chars().count() <= w);
+    if let Some(t) = text {
+        spans.insert(4, Span::styled(t, theme::fg(theme::context_hex(c))));
+    }
 }
 
 /// The `◉n ●n ✕n` marks.
@@ -273,6 +311,7 @@ fn board_rows(app: &App, computer: &str, rows: &mut Vec<Row>, w: usize) {
         if token {
             spans.push(Span::styled(" 🔑 token", theme::fg(theme::NEEDS_YOU)));
         }
+        context_tag(&mut spans, entry_context(app, &name).as_deref(), w);
         rows.push(
             Row::new(Line::from(spans))
                 .hit(Hit::Project(computer.to_string(), name.clone()))

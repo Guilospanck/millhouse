@@ -76,6 +76,8 @@ export interface ProjectRow {
   /** The image's key hint (`T then b builds it`): the selected project only. */
   imageHint: boolean
   agents: AgentLine[]
+  /** Its context (`personal`, `work`), drawn after the name in its colour. */
+  context: string | null
   problem?: string
 }
 
@@ -115,6 +117,7 @@ export function leftRows(
       image,
       imageHint: selected && !!image?.hint,
       agents,
+      context: p.context ?? null,
       problem: p.problem,
     }
   })
@@ -127,6 +130,8 @@ export interface Group {
   note: string
   /** Not off: its header is not red. */
   on: boolean
+  /** It holds the selected project: its header gets `▸` and the name bold bright. */
+  holds: boolean
   rows: ProjectRow[]
 }
 
@@ -152,6 +157,7 @@ function summaryRows(s: Summary): ProjectRow[] {
     warn: p.token_warn ?? null,
     image: p.image ? { warn: p.image.warn, text: p.image.text, hint: false } : null,
     imageHint: false,
+    context: p.context ?? null,
     agents: s.agents
       .filter((a) => a.project === p.name && (a.status === 'working' || a.status === 'needs_you'))
       .map((a) => ({ ticket: a.ticket, asking: a.status === 'needs_you', runs: a.status === 'working' })),
@@ -180,8 +186,14 @@ export function groupRows(
           ? leftRows(board.projects, board.tickets, board.runner, sel.computer === s.name ? sel : { project: null, ticket: null })
           : summaryRows(s)
     }
-    return { name: s.name, state: s.state, note: groupNote(s, nowMs), on: !off, rows }
+    return { name: s.name, state: s.state, note: groupNote(s, nowMs), on: !off, holds: sel.computer === s.name && sel.project !== null, rows }
   })
+}
+
+/** The board title's computer and project (`board_title`, src/tui/view/board.rs): `this` for this computer. The computer part shrinks first. */
+export function boardTitleParts(computer: string, project: string | null): { computer: string; project: string } | null {
+  if (project === null) return null
+  return { computer: computer === thisComputer() ? 'this' : computer, project }
 }
 
 /** A row the keys walk: a project, or an agent (its ticket), of a computer. */
