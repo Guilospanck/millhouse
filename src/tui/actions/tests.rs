@@ -134,8 +134,14 @@ impl ApiLike for &Fake {
         self.log(format!("store_github_token {project} {token}"))?;
         Ok(self.stored.borrow().clone())
     }
-    async fn store_claude_token(&self, provider: &str, token: &str) -> Result<Value, ApiErr> {
-        self.log(format!("store_claude_token {provider} {token}"))?;
+    async fn store_claude_token(
+        &self,
+        provider: &str,
+        token: &str,
+        unchecked: bool,
+    ) -> Result<Value, ApiErr> {
+        let how = if unchecked { " unchecked" } else { "" };
+        self.log(format!("store_claude_token {provider} {token}{how}"))?;
         Ok(json!({"state": "ok", "reason": "OK"}))
     }
     async fn check_claude_token(&self, provider: &str) -> Result<Value, ApiErr> {
@@ -4701,6 +4707,73 @@ async fn a_failed_store_keeps_the_box_with_the_error_and_an_empty_field() {
         ClaudeTokenState::Failed("osh mcp provider update exited with 1: refused".into())
     );
     assert!(b.field.is_empty());
+}
+
+#[tokio::test]
+async fn a_refused_token_is_said_and_a_check_that_could_not_tell_offers_y() {
+    let mut f = fix();
+    f.key(KeyCode::Char('A')).await;
+    // Refused by the pre-check: the box says why, the field is empty for another paste.
+    f.paste("tok-test").await;
+    f.fake
+        .fail_with(Some(422), "this token was refused by Claude: 401 invalid");
+    f.key(KeyCode::Enter).await;
+    assert_eq!(claude_box(&f).hint(), "esc closes (the check goes on)");
+    f.run_jobs().await;
+    let b = claude_box(&f);
+    assert_eq!(
+        b.state,
+        ClaudeTokenState::Failed("this token was refused by Claude: 401 invalid".into())
+    );
+    assert!(b.field.is_empty());
+    assert!(!b.hint().contains("y stores"), "{}", b.hint());
+    f.key(KeyCode::Char('y')).await;
+    assert!(f.ui.jobs.is_empty(), "y stored a refused token");
+    // Could not tell: nothing stored, `y` stores the same token unchecked.
+    f.paste("tok-test").await;
+    f.fake
+        .fail_with(Some(424), "could not check the token: offline");
+    f.key(KeyCode::Enter).await;
+    f.run_jobs().await;
+    let b = claude_box(&f);
+    assert_eq!(
+        b.state,
+        ClaudeTokenState::Unchecked("could not check the token: offline · nothing stored".into())
+    );
+    assert!(
+        b.hint().starts_with("y stores it anyway · "),
+        "{}",
+        b.hint()
+    );
+    f.key(KeyCode::Char('y')).await;
+    assert_eq!(claude_box(&f).state, ClaudeTokenState::Checking);
+    assert!(!format!("{:?}", f.ui.jobs).contains("tok-test"));
+    f.run_jobs().await;
+    assert_eq!(
+        f.fake.calls(),
+        vec![
+            "store_claude_token claude-code tok-test",
+            "store_claude_token claude-code tok-test",
+            "store_claude_token claude-code tok-test unchecked",
+        ]
+    );
+    assert_eq!(claude_box(&f).state, ClaudeTokenState::Done(STORED.into()));
+    assert!(!claude_box(&f).hint().contains("y stores"));
+}
+
+#[tokio::test]
+async fn another_key_after_a_check_that_could_not_tell_drops_the_offer() {
+    let mut f = fix();
+    f.key(KeyCode::Char('A')).await;
+    f.paste("tok-test").await;
+    f.fake
+        .fail_with(Some(424), "could not check the token: offline");
+    f.key(KeyCode::Enter).await;
+    f.run_jobs().await;
+    f.key(KeyCode::Char('x')).await;
+    assert_eq!(claude_box(&f).state, ClaudeTokenState::Idle);
+    f.key(KeyCode::Char('y')).await;
+    assert!(f.ui.jobs.is_empty(), "the offer outlived another key");
 }
 
 #[tokio::test]

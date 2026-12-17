@@ -1000,6 +1000,9 @@ struct Inner<T: OshTransport> {
     token_store: tokio::sync::Mutex<()>,
     /// Hands a pasted Claude token to osh (`osh mcp provider update`); none stores nothing.
     provider_update: Mutex<Option<Arc<dyn crate::setup::guided::ProviderAdd>>>,
+    /// Checks a pasted Claude token before it is stored (this computer's `claude -p`);
+    /// none can check nothing, so a token is stored only when the owner chooses to.
+    token_precheck: Mutex<Option<Arc<crate::claude_precheck::HostClaude>>>,
     /// Session starts, hand-backs, messages and pasted images under way, per sandbox: a
     /// move closes the sandbox's sessions only once none is (see `Runner::sandbox_op`).
     sandbox_ops: Arc<Mutex<HashMap<String, usize>>>,
@@ -1384,6 +1387,7 @@ impl<T: OshTransport> Runner<T> {
                 token_checks: Default::default(),
                 token_store: Default::default(),
                 provider_update: Default::default(),
+                token_precheck: Default::default(),
                 imaging: Default::default(),
                 image_codes: Default::default(),
                 moving: Default::default(),
@@ -6775,15 +6779,25 @@ impl<T: OshTransport> Runner<T> {
         *lock(&self.inner.provider_update) = Some(p);
     }
 
+    /// Set what checks a pasted Claude token before it is stored.
+    pub fn set_token_precheck(&self, p: Arc<crate::claude_precheck::HostClaude>) {
+        *lock(&self.inner.token_precheck) = Some(p);
+    }
+
     /// Store a pasted token as provider `provider`'s credential, then check it (the
     /// owner's check: its result replaces what is on record; `ok` lifts the pause and
     /// resumes the sessions that failed with a login error). The provider must be the
-    /// Claude one, named by a context, and on osh (`sandbox_options`). The token goes only
-    /// to `osh mcp provider update`'s stdin; every error is redacted with it.
+    /// Claude one, named by a context, and on osh (`sandbox_options`). Before it is stored
+    /// the token is pre-checked on this computer ([`crate::claude_precheck`]): refused, or
+    /// a check that could not tell, stores nothing (the token in use stays); `unchecked`
+    /// (the owner's "store anyway" after a check that could not tell) skips it. The token
+    /// goes only to the pre-check's environment and `osh mcp provider update`'s stdin;
+    /// every error is redacted with it.
     pub async fn store_claude_token(
         &self,
         provider: &str,
         token: &claude_login::Pasted,
+        unchecked: bool,
     ) -> Result<TokenHealth, claude_login::TokenStoreError> {
         use claude_login::TokenStoreError as E;
         let t = claude_login::check_pasted(token.expose())?;
@@ -6821,6 +6835,35 @@ impl<T: OshTransport> Runner<T> {
                 "this server cannot update osh's credentials".into(),
             ));
         };
+        if unchecked {
+            eprintln!(
+                "millhouse: runner: a Claude token for {provider} is stored unchecked (the owner chose it)"
+            );
+        } else {
+            use crate::claude_precheck::Precheck;
+            let pre = lock(&self.inner.token_precheck).clone();
+            let found = match pre {
+                Some(p) => p.check(t).await,
+                None => Precheck::Unchecked("this server cannot check a token".into()),
+            };
+            match found {
+                Precheck::Works => {}
+                Precheck::Refused(why) => {
+                    eprintln!(
+                        "millhouse: runner: a Claude token for {provider} was refused, not stored: {why}"
+                    );
+                    return Err(E::Refused(format!(
+                        "this token was refused by Claude: {why}"
+                    )));
+                }
+                Precheck::Unchecked(why) => {
+                    eprintln!(
+                        "millhouse: runner: a Claude token for {provider} could not be checked, not stored: {why}"
+                    );
+                    return Err(E::Unchecked(format!("could not check the token: {why}")));
+                }
+            }
+        }
         let (name, sent) = (
             provider.to_string(),
             claude_login::Pasted::new(t.to_string()),
@@ -7914,6 +7957,8 @@ pub async fn start(
         program: cfg.osh.program.display().to_string(),
         limit: Duration::from_secs(60),
     }));
+    // ... after this computer's `claude -p` accepted it.
+    runner.set_token_precheck(Arc::new(crate::claude_precheck::HostClaude::real()));
     // A ticket moved to another project takes its saved runs, kept state and message
     // images with it.
     runner.hook_moves();
@@ -8029,9 +8074,9 @@ pub async fn start_with<T: OshTransport, F: OshTransport>(
         Box::pin(async move { r.recheck_claude_token(&p).await })
     })));
     let storing = runner.clone();
-    status.set_token_storer(Some(Arc::new(move |p, token| {
+    status.set_token_storer(Some(Arc::new(move |p, token, unchecked| {
         let r = storing.clone();
-        Box::pin(async move { r.store_claude_token(&p, &token).await })
+        Box::pin(async move { r.store_claude_token(&p, &token, unchecked).await })
     })));
     let followers = Followers::new(follow_osh, FOLLOW_EVERY);
     status.set_live(Some(Arc::new(move |job| followers.subscribe(&job))));

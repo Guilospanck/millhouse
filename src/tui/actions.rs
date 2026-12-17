@@ -105,8 +105,14 @@ pub trait ApiLike {
     async fn add_comment(&self, id: &str, text: &str) -> Result<(), ApiErr>;
     /// Store the project's GitHub token; the answer lists the tickets queued.
     async fn store_github_token(&self, project: &str, token: &str) -> Result<Value, ApiErr>;
-    /// Store a pasted Claude token, then check it; the answer is `{state, reason}`.
-    async fn store_claude_token(&self, provider: &str, token: &str) -> Result<Value, ApiErr>;
+    /// Store a pasted Claude token (after the server's pre-check, unless `unchecked`),
+    /// then check it; the answer is `{state, reason}`.
+    async fn store_claude_token(
+        &self,
+        provider: &str,
+        token: &str,
+        unchecked: bool,
+    ) -> Result<Value, ApiErr>;
     /// Check the Claude token now; the answer is `{state, reason}`.
     async fn check_claude_token(&self, provider: &str) -> Result<Value, ApiErr>;
     async fn removal_preview(&self, project: &str) -> Result<Value, ApiErr>;
@@ -186,8 +192,13 @@ impl ApiLike for Api {
     async fn store_github_token(&self, project: &str, token: &str) -> Result<Value, ApiErr> {
         Api::store_github_token(self, project, token).await
     }
-    async fn store_claude_token(&self, provider: &str, token: &str) -> Result<Value, ApiErr> {
-        Api::store_claude_token(self, provider, token).await
+    async fn store_claude_token(
+        &self,
+        provider: &str,
+        token: &str,
+        unchecked: bool,
+    ) -> Result<Value, ApiErr> {
+        Api::store_claude_token(self, provider, token, unchecked).await
     }
     async fn check_claude_token(&self, provider: &str) -> Result<Value, ApiErr> {
         Api::check_claude_token(self, provider).await
@@ -385,7 +396,12 @@ pub enum Job {
     StoreToken { project: String, token: Secret },
     /// Send a pasted Claude token to this Mac's server (which stores it with osh and
     /// checks it). Zeroed when the job is dropped; `Debug` shows nothing of it.
-    StoreClaudeToken { provider: String, token: Secret },
+    /// `unchecked`: without the server's pre-check (`y` after one that could not tell).
+    StoreClaudeToken {
+        provider: String,
+        token: Secret,
+        unchecked: bool,
+    },
     /// `r` in the Claude token box: check the token again.
     CheckClaudeToken { provider: String },
     /// `c` in the Claude token box: `claude setup-token` onto the clipboard.
@@ -1134,12 +1150,23 @@ pub async fn run_api_job<A: ApiLike>(api: &A, job: &Job) -> Msg {
             result,
         };
     }
-    if let Job::StoreClaudeToken { provider, token } = job {
-        let result = api
-            .store_claude_token(provider, token.expose())
+    if let Job::StoreClaudeToken {
+        provider,
+        token,
+        unchecked,
+    } = job
+    {
+        let result = match api
+            .store_claude_token(provider, token.expose(), *unchecked)
             .await
-            .map(|v| v.to_string())
-            .map_err(|e| clean(&e.message));
+        {
+            Ok(v) => Ok(v.to_string()),
+            // The pre-check could not tell: nothing stored, the box offers `y`.
+            Err(e) if e.status == Some(crate::tui::claude_token_box::UNCHECKED_STATUS) => {
+                Ok(crate::tui::claude_token_box::unchecked_answer(&clean(&e.message)).to_string())
+            }
+            Err(e) => Err(clean(&e.message)),
+        };
         return Msg::Done {
             kind: DoneKind::ClaudeTokenStored,
             result,
@@ -1371,7 +1398,7 @@ pub fn finish(
                     let mut b = ClaudeTokenBox::open(app);
                     b.done(stored, r);
                     use crate::tui::claude_token_box::ClaudeTokenState as S;
-                    if let S::Done(t) | S::Failed(t) = b.state {
+                    if let S::Done(t) | S::Failed(t) | S::Unchecked(t) = b.state {
                         app.set_flash(format!("Claude token: {t}"), now);
                     }
                 }

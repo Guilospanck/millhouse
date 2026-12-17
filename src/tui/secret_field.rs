@@ -29,6 +29,10 @@ impl Secret {
     pub fn expose(&self) -> &str {
         &self.0
     }
+    /// A second copy (zeroed on its own drop), kept while the first is sent.
+    pub fn copy(&self) -> Secret {
+        Secret(self.0.clone())
+    }
 }
 
 impl std::fmt::Debug for Secret {

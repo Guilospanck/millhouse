@@ -122,7 +122,9 @@ describe('api client', () => {
     await storeClaudeToken('claude-code', ' tok-test\n')
     let c = lastCall()
     expect(c.url).toBe('/api/claude-token')
-    expect(JSON.parse(c.init.body as string)).toEqual({ provider: 'claude-code', token: 'tok-test' })
+    expect(JSON.parse(c.init.body as string)).toEqual({ provider: 'claude-code', token: 'tok-test', unchecked: false })
+    await storeClaudeToken('claude-code', 'tok-test', true)
+    expect(JSON.parse(lastCall().init.body as string)).toEqual({ provider: 'claude-code', token: 'tok-test', unchecked: true })
     chooseComputer('mini')
     try {
       fetchMock.mockClear()

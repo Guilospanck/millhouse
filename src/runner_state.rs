@@ -1049,12 +1049,13 @@ pub type ProjectTeardown = Arc<dyn Fn(Teardown) -> TeardownFuture + Send + Sync>
 /// test): the health it found.
 pub type TokenCheckFuture = Pin<Box<dyn Future<Output = TokenHealth> + Send>>;
 pub type TokenChecker = Arc<dyn Fn(String) -> TokenCheckFuture + Send + Sync>;
-/// What a running runner does with a token pasted for provider `name`: stored with
-/// `osh mcp provider update`, then checked (`Runner::store_claude_token`).
+/// What a running runner does with a token pasted for provider `name`: pre-checked (unless
+/// the owner chose to store it unchecked, the `bool`), stored with `osh mcp provider
+/// update`, then checked (`Runner::store_claude_token`).
 pub type TokenStoreFuture =
     Pin<Box<dyn Future<Output = Result<TokenHealth, crate::claude_login::TokenStoreError>> + Send>>;
 pub type TokenStorer =
-    Arc<dyn Fn(String, crate::claude_login::Pasted) -> TokenStoreFuture + Send + Sync>;
+    Arc<dyn Fn(String, crate::claude_login::Pasted, bool) -> TokenStoreFuture + Send + Sync>;
 /// Follow a job's events: `(job id, whether it is a Claude step's job)`.
 pub type LiveSource = Arc<dyn Fn(String) -> Subscription + Send + Sync>;
 

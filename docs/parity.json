@@ -497,6 +497,11 @@
       "web": "web/src/lib/claude-token-box.ts"
     },
     {
+      "rule": "claude token pre-check (checking the token… while it runs (only esc in the terminal app; save and Check again disabled on the web); refused by Claude: the reason, nothing stored, paste again; could not check: the reason · nothing stored, then y / Store anyway stores the same token unchecked, any other key or a new paste drops the offer)",
+      "rust": "src/tui/claude_token_box.rs",
+      "web": "web/src/lib/claude-token-box.ts"
+    },
+    {
       "rule": "image box (y build when no sandbox exists, y build and move when it exists, d delete and recreate, n run without it, a refused answer says why, j/k scroll, esc closes; b in the toolchains box opens it; it opens by itself once for a shown ticket waiting for an image)",
       "rust": "src/tui/image_box.rs",
       "web": "web/src/lib/image-box.ts"

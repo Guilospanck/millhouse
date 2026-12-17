@@ -2237,10 +2237,16 @@ struct ClaudeTokenBody {
     #[serde(default)]
     provider: Option<String>,
     token: crate::claude_login::Pasted,
+    /// Store it without the pre-check: the owner's "store anyway" after a pre-check that
+    /// could not tell.
+    #[serde(default)]
+    unchecked: bool,
 }
 
-/// `POST /api/claude-token`: store a pasted token as the Claude provider's credential
-/// (`osh mcp provider update` on stdin), then check it; answers what the check found.
+/// `POST /api/claude-token`: pre-check a pasted token on this computer, store it as the
+/// Claude provider's credential (`osh mcp provider update` on stdin), then check it;
+/// answers what the check found. Refused by Claude is 422, a pre-check that could not
+/// tell is 424 (nothing stored either way; `unchecked: true` stores it without one).
 /// This Mac's own: the board proxy never forwards it (a remote computer's token is
 /// pasted on that computer).
 async fn store_claude_token(
@@ -2257,11 +2263,13 @@ async fn store_claude_token(
     // length check in the store (the body limit bounds the input; cleaning only shrinks it).
     let token =
         crate::claude_login::Pasted::new(crate::claude_login::clean_token(b.token.expose()));
-    match store(provider, token).await {
+    match store(provider, token, b.unchecked).await {
         Ok(h) => Ok(Json(h)),
         Err(E::Invalid(e)) => Err(ApiError::new(StatusCode::BAD_REQUEST, e)),
         Err(E::Unknown(e)) => Err(ApiError::new(StatusCode::CONFLICT, e)),
         Err(E::Failed(e)) => Err(ApiError::new(StatusCode::BAD_GATEWAY, e)),
+        Err(E::Refused(e)) => Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, e)),
+        Err(E::Unchecked(e)) => Err(ApiError::new(StatusCode::FAILED_DEPENDENCY, e)),
     }
 }
 

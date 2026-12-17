@@ -77,12 +77,14 @@ export const addProject = (p: ExistingProject) => post<AddedProject>('/api/proje
 export const storeGithubToken = (project: string, token: string) =>
   post<TokenStored>(`/api/projects/${enc(project)}/github-token`, { token: token.trim() })
 /**
- * Store a pasted Claude token on this Mac's server, which hands it to osh and checks it.
- * Never through the board proxy: another computer's token is pasted on that computer.
+ * Store a pasted Claude token on this Mac's server, which pre-checks it (refused: 422, could
+ * not tell: 424, nothing stored either way), hands it to osh and checks it. `unchecked` skips
+ * the pre-check (the owner's "store anyway"). Never through the board proxy: another
+ * computer's token is pasted on that computer.
  */
-export async function storeClaudeToken(provider: string, token: string): Promise<TokenHealth> {
+export async function storeClaudeToken(provider: string, token: string, unchecked = false): Promise<TokenHealth> {
   if (currentComputer() !== null) throw new ApiError('a Claude token is pasted on its own computer', 0)
-  return post<TokenHealth>('/api/claude-token', { provider, token: token.trim() })
+  return post<TokenHealth>('/api/claude-token', { provider, token: token.trim(), unchecked })
 }
 /** Check the agents' Claude token now, on the computer shown. */
 export const checkClaudeToken = (provider: string) => post<TokenHealth>('/api/claude-token/check', { provider })

@@ -513,7 +513,7 @@ fn claude_token_lines(b: &ClaudeTokenBox, app: &App, w: usize) -> Vec<Line<'stat
                 v.push(Line::styled(l, theme::fg(theme::DONE)));
             }
         }
-        ClaudeTokenState::Failed(e) => {
+        ClaudeTokenState::Failed(e) | ClaudeTokenState::Unchecked(e) => {
             for l in wrap(e, w, "") {
                 v.push(Line::styled(l, theme::fg(theme::FAILED)));
             }

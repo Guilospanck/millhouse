@@ -1,6 +1,6 @@
 <script lang="ts">
   import { checkClaudeToken, storeClaudeToken } from './api'
-  import { CHECKING, elsewhere, errorText, HOW, providerOf, reasonOf, resultText, SETUP_COMMAND, stateWord, tokenToSend } from './claude-token-box'
+  import { CHECKING, elsewhere, failureOf, HOW, providerOf, reasonOf, resultText, SETUP_COMMAND, stateWord, tokenToSend } from './claude-token-box'
   import type { RunnerStatus } from './types'
 
   let { status, computer = null, ondone = () => {} }: {
@@ -17,6 +17,9 @@
   let busy = $state(false)
   let result = $state<string | null>(null)
   let failed = $state(false)
+  // The token sent, kept only after a pre-check that could not tell (for "Store anyway");
+  // dropped by any other answer, a new paste or another button.
+  let pending = $state<string | null>(null)
 
   const provider = $derived(providerOf(status))
   const word = $derived(stateWord(status, provider))
@@ -24,22 +27,31 @@
   const checkedAt = $derived(status?.claude_tokens?.[provider]?.checked_at ?? null)
   const local = $derived(computer === null)
 
-  async function run(stored: boolean, token: string | null) {
+  async function run(stored: boolean, token: string | null, unchecked = false) {
     busy = true
     failed = false
+    pending = null
     result = CHECKING
     try {
-      const h = stored && token !== null ? await storeClaudeToken(provider, token) : await checkClaudeToken(provider)
+      const h = stored && token !== null ? await storeClaudeToken(provider, token, unchecked) : await checkClaudeToken(provider)
       const r = resultText(stored, h)
       result = r.text
       failed = r.failed
       ondone()
     } catch (e) {
       failed = true
-      result = errorText(e, token ?? '')
+      const f = failureOf(e, token ?? '')
+      result = f.text
+      if (stored && !unchecked && f.storeAnyway) pending = token
     } finally {
       busy = false
     }
+  }
+
+  function storeAnyway() {
+    const token = pending
+    if (busy || !local || token === null) return
+    void run(true, token, true)
   }
 
   function save() {
@@ -91,6 +103,7 @@
         spellcheck="false"
         aria-label="Claude token"
         class="fld"
+        oninput={() => (pending = null)}
         bind:value={field}
       />
       <button type="button" class="btn go" disabled={busy || field === ''} title={field === '' ? 'paste the token first' : undefined} onclick={save}>save</button>
@@ -100,6 +113,9 @@
   {/if}
   <button type="button" class="btn" disabled={busy} onclick={check}>Check again</button>
   {#if result}<p role={failed ? 'alert' : 'status'} class:err={failed}>{result}</p>{/if}
+  {#if pending !== null && local && !busy}
+    <button type="button" class="btn" onclick={storeAnyway}>Store anyway</button>
+  {/if}
 </section>
 
 <style>

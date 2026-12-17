@@ -120,6 +120,11 @@ pub enum TokenStoreError {
     Unknown(String),
     /// osh could not be asked, or refused it (redacted).
     Failed(String),
+    /// The pre-check found Claude refuses the token: nothing was stored.
+    Refused(String),
+    /// The pre-check could not tell (no `claude` here, offline, a timeout): nothing was
+    /// stored; the owner may store it anyway.
+    Unchecked(String),
 }
 
 impl std::fmt::Display for TokenStoreError {
@@ -127,7 +132,9 @@ impl std::fmt::Display for TokenStoreError {
         match self {
             TokenStoreError::Invalid(s)
             | TokenStoreError::Unknown(s)
-            | TokenStoreError::Failed(s) => f.write_str(s),
+            | TokenStoreError::Failed(s)
+            | TokenStoreError::Refused(s)
+            | TokenStoreError::Unchecked(s) => f.write_str(s),
         }
     }
 }

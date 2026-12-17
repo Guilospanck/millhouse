@@ -11767,8 +11767,8 @@ mod claude_token {
         );
         let (a, b) = (pasted("tok-test-one"), pasted("tok-test-two"));
         let _ = tokio::join!(
-            env.runner.store_claude_token(P, &a),
-            env.runner.store_claude_token(P, &b)
+            env.runner.store_claude_token(P, &a, true),
+            env.runner.store_claude_token(P, &b, true)
         );
         let most = o.most.load(std::sync::atomic::Ordering::SeqCst);
         assert_eq!(most, 1, "two updates ran at once");
@@ -11791,7 +11791,7 @@ mod claude_token {
             (&*"a".repeat(513), P),
             ("tok-test-value", "other"),
         ] {
-            let e = env.runner.store_claude_token(p, &pasted(t)).await;
+            let e = env.runner.store_claude_token(p, &pasted(t), false).await;
             assert!(
                 matches!(
                     e,
@@ -11811,7 +11811,7 @@ mod claude_token {
         );
         let e = env
             .runner
-            .store_claude_token(P, &pasted("tok-test-value"))
+            .store_claude_token(P, &pasted("tok-test-value"), true)
             .await;
         assert!(matches!(e, Err(TokenStoreError::Unknown(_))), "{e:?}");
         assert!(up.seen.lock().unwrap().is_empty());
@@ -11819,7 +11819,7 @@ mod claude_token {
         *up.reply.lock().unwrap() = Some("osh: mcp: bad tok-test-value".into());
         let e = env
             .runner
-            .store_claude_token(P, &pasted(" tok-test-value\n"))
+            .store_claude_token(P, &pasted(" tok-test-value\n"), true)
             .await;
         let Err(TokenStoreError::Failed(why)) = e else {
             panic!("{e:?}")
@@ -11833,7 +11833,7 @@ mod claude_token {
         env.fake.script("claude_smoke", vec![smoke(0, OK_JSON, "")]);
         let h = env
             .runner
-            .store_claude_token(P, &pasted("tok-test-value\n"))
+            .store_claude_token(P, &pasted("tok-test-value\n"), true)
             .await
             .unwrap();
         assert_eq!(h.state, TokenState::Ok, "{}", h.reason);
@@ -11861,9 +11861,137 @@ mod claude_token {
         env.fake.script("sandbox_options", vec![on_osh()]);
         let e = env
             .runner
-            .store_claude_token(P, &pasted("tok-test-value"))
+            .store_claude_token(P, &pasted("tok-test-value"), true)
             .await;
         assert!(matches!(e, Err(TokenStoreError::Failed(_))), "{e:?}");
+    }
+
+    /// A fake `claude` on its own `PATH` for the pre-check: it notes each run (never the
+    /// token) in `ran`, then prints `out` and exits with `code`.
+    fn host_claude(
+        dir: &std::path::Path,
+        out: &str,
+        code: i32,
+    ) -> (
+        Arc<millhouse::claude_precheck::HostClaude>,
+        std::path::PathBuf,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let (ran, printed) = (dir.join("ran"), dir.join("out"));
+        std::fs::write(&printed, out).unwrap();
+        let script = format!(
+            "#!/bin/sh\necho run >> '{}'\ncat '{}'\nexit {code}\n",
+            ran.display(),
+            printed.display()
+        );
+        let p = bin.join("claude");
+        std::fs::write(&p, script).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let h = millhouse::claude_precheck::HostClaude {
+            places: millhouse::programs::Places {
+                path: Some(std::env::join_paths([bin, "/bin".into(), "/usr/bin".into()]).unwrap()),
+                fallbacks: vec![],
+            },
+            limit: Duration::from_secs(20),
+            temp_in: Some(dir.to_path_buf()),
+        };
+        (Arc::new(h), ran)
+    }
+
+    fn runs(ran: &std::path::Path) -> usize {
+        std::fs::read_to_string(ran)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    }
+
+    // Real time: the pre-check waits on a real process.
+    #[tokio::test]
+    async fn a_pasted_token_is_checked_before_it_is_stored() {
+        use millhouse::claude_login::TokenStoreError;
+        let d = tempfile::tempdir().unwrap();
+        let env = setup(1);
+        let up = Arc::new(Updates::default());
+        env.runner
+            .set_provider_update(Arc::new(UpdatesRef(up.clone())));
+        env.status.set_claude_token(P, bad());
+        env.fake.script("sandbox_options", vec![on_osh(); 5]);
+        // No pre-check on this server: nothing stored, the owner may store it anyway.
+        let e = env
+            .runner
+            .store_claude_token(P, &pasted("tok-test-value"), false)
+            .await;
+        assert!(matches!(e, Err(TokenStoreError::Unchecked(_))), "{e:?}");
+        // Refused by Claude: nothing stored, the token in use stays, the reason is said.
+        let (h, ran) = host_claude(d.path(), BAD_JSON, 1);
+        env.runner.set_token_precheck(h);
+        let e = env
+            .runner
+            .store_claude_token(P, &pasted("tok-test-value"), false)
+            .await;
+        let Err(TokenStoreError::Refused(why)) = e else {
+            panic!("{e:?}")
+        };
+        assert_eq!(
+            why,
+            "this token was refused by Claude: Failed to authenticate. API Error: 401 OAuth access token is invalid."
+        );
+        assert_eq!(runs(&ran), 1);
+        assert!(
+            up.seen.lock().unwrap().is_empty(),
+            "a refused token was stored"
+        );
+        assert_eq!(state(&env), TokenState::Bad);
+        assert!(env.fake.smokes().is_empty());
+        // Could not check (offline): nothing stored either.
+        let (h, ran) = host_claude(d.path(), "Unable to connect to Anthropic services", 1);
+        env.runner.set_token_precheck(h);
+        let e = env
+            .runner
+            .store_claude_token(P, &pasted("tok-test-value"), false)
+            .await;
+        let Err(TokenStoreError::Unchecked(why)) = e else {
+            panic!("{e:?}")
+        };
+        assert_eq!(
+            why,
+            "could not check the token: Unable to connect to Anthropic services"
+        );
+        assert!(up.seen.lock().unwrap().is_empty());
+        // Store anyway: no pre-check runs, the token is stored, then checked as before.
+        let before = runs(&ran);
+        env.fake
+            .script("sandbox_list", vec![listed(&[("mh-p-app", "Ready")]); 2]);
+        env.fake.script(
+            "claude_smoke",
+            vec![smoke(0, OK_JSON, ""), smoke(0, OK_JSON, "")],
+        );
+        let h = env
+            .runner
+            .store_claude_token(P, &pasted("tok-test-value"), true)
+            .await
+            .unwrap();
+        assert_eq!(h.state, TokenState::Ok, "{}", h.reason);
+        assert_eq!(runs(&ran), before, "store anyway ran the pre-check");
+        assert_eq!(up.seen.lock().unwrap().len(), 1);
+        // Works: stored, then the sandbox check runs as today.
+        let (h, ran) = host_claude(d.path(), OK_JSON, 0);
+        env.runner.set_token_precheck(h);
+        let before = runs(&ran);
+        let h = env
+            .runner
+            .store_claude_token(P, &pasted("tok-test-two"), false)
+            .await
+            .unwrap();
+        assert_eq!(h.state, TokenState::Ok, "{}", h.reason);
+        assert_eq!(runs(&ran), before + 1);
+        assert_eq!(
+            up.seen.lock().unwrap().last().unwrap(),
+            &(P.to_string(), "tok-test-two".to_string())
+        );
+        assert_eq!(env.fake.smokes(), ["mh-p-app", "mh-p-app"]);
     }
 
     #[tokio::test(start_paused = true)]

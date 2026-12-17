@@ -1014,13 +1014,21 @@ async fn a_pasted_claude_token_goes_to_the_runner_and_never_comes_back() {
     let (s, v) = send_json(&app, paste(body)).await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
     let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
-    let sn = seen.clone();
-    status.set_token_storer(Some(Arc::new(move |p, t| {
+    let unchecked = Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
+    let (sn, un) = (seen.clone(), unchecked.clone());
+    status.set_token_storer(Some(Arc::new(move |p, t, force| {
         sn.lock().unwrap().push((p.clone(), t.expose().to_string()));
+        un.lock().unwrap().push(force);
         Box::pin(async move {
             match t.expose() {
                 "tok-refused" => Err(TokenStoreError::Failed("osh refused it".into())),
                 "tok-invalid" => Err(TokenStoreError::Invalid("not a token".into())),
+                "tok-bad" => Err(TokenStoreError::Refused(
+                    "this token was refused by Claude: 401".into(),
+                )),
+                "tok-offline" if !force => Err(TokenStoreError::Unchecked(
+                    "could not check the token: offline".into(),
+                )),
                 _ => Ok(TokenHealth {
                     state: TokenState::Ok,
                     checked_at: None,
@@ -1049,6 +1057,21 @@ async fn a_pasted_claude_token_goes_to_the_runner_and_never_comes_back() {
     let (s, v) = send_json(&app, paste(r#"{"token":"tok-refused"}"#)).await;
     assert_eq!(s, StatusCode::BAD_GATEWAY, "{v}");
     assert_eq!(v["error"], "osh refused it");
+    // The pre-check: refused by Claude is 422, could not tell is 424, and `unchecked`
+    // (store anyway) reaches the runner.
+    let (s, v) = send_json(&app, paste(r#"{"token":"tok-bad"}"#)).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert_eq!(v["error"], "this token was refused by Claude: 401");
+    let (s, v) = send_json(&app, paste(r#"{"token":"tok-offline"}"#)).await;
+    assert_eq!(s, StatusCode::FAILED_DEPENDENCY, "{v}");
+    assert_eq!(v["error"], "could not check the token: offline");
+    let (s, v) = send_json(&app, paste(r#"{"token":"tok-offline","unchecked":true}"#)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        unchecked.lock().unwrap().iter().filter(|u| **u).count(),
+        1,
+        "only the store anyway is unchecked"
+    );
     // Unknown fields, a missing token, and a body over 4096 bytes are refused.
     let (s, _) = send_json(&app, paste(r#"{"token":"tok-x","x":1}"#)).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
@@ -1070,7 +1093,7 @@ async fn a_pasted_claude_token_goes_to_the_runner_and_never_comes_back() {
     )
     .await;
     assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
-    assert_eq!(seen.lock().unwrap().len(), 5);
+    assert_eq!(seen.lock().unwrap().len(), 8);
     assert_eq!(
         seen.lock().unwrap()[0],
         ("claude-code".into(), "tok-test-value".into())

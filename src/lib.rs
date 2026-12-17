@@ -2,6 +2,7 @@ pub mod agent_setup;
 pub mod backoff;
 pub mod board;
 pub mod claude_login;
+pub mod claude_precheck;
 pub mod computers;
 pub mod config;
 pub mod exec;

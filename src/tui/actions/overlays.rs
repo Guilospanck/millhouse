@@ -195,6 +195,12 @@ impl<A: ApiLike> Actor<A> {
                     BoxOut::Send(token) => ui.jobs.push(Job::StoreClaudeToken {
                         provider: b.provider.clone(),
                         token,
+                        unchecked: false,
+                    }),
+                    BoxOut::StoreAnyway(token) => ui.jobs.push(Job::StoreClaudeToken {
+                        provider: b.provider.clone(),
+                        token,
+                        unchecked: true,
                     }),
                 }
                 if b.field.take_refused() {

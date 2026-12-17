@@ -38,10 +38,11 @@ const AGENT_SETUP_WAIT: Duration = Duration::from_secs(3600);
 /// then runs its own, each a sandbox list and the smoke test (osh calls of 120 s at most);
 /// the same limit as the board proxy's for it.
 const CLAUDE_TOKEN_WAIT: Duration = Duration::from_secs(4 * 120 + 60);
-/// A Claude token store: osh's options (120 s), the update (60 s), the recheck (4 x 120 s)
-/// and a store ahead of it (120 s of that) outlast any check, so a stored token never
-/// reads as a timeout.
-const CLAUDE_TOKEN_STORE_WAIT: Duration = Duration::from_secs(120 + 60 + 4 * 120 + 120);
+/// A Claude token store: osh's options (120 s), the pre-check (60 s), the update (60 s),
+/// the recheck (4 x 120 s) and a store ahead of it (120 s of that) outlast any check, so a
+/// stored token never reads as a timeout.
+const CLAUDE_TOKEN_STORE_WAIT: Duration =
+    Duration::from_secs(120 + crate::claude_precheck::PRECHECK_SECS + 60 + 4 * 120 + 120);
 /// A project removal on the server (stopping agents, deleting the sandbox and files).
 /// The most a plain reply may hold.
 const REPLY_MAX: usize = 32 << 20;
@@ -696,16 +697,24 @@ impl Api {
     }
 
     /// Store a token pasted for the Claude provider `provider` (osh's credential, set by
-    /// the server), then check it; the answer is `{state, reason, ...}`. This Mac's
+    /// the server) once the server's pre-check accepted it (`unchecked`: without the
+    /// pre-check, the owner's "store anyway"), then check it; the answer is `{state,
+    /// reason, ...}`, a refusal 422, a pre-check that could not tell 424. This Mac's
     /// server only: the board proxy never carries a token. The token is only in the
     /// request body; no error text of this client carries it.
-    pub async fn store_claude_token(&self, provider: &str, token: &str) -> Result<Value, ApiErr> {
+    pub async fn store_claude_token(
+        &self,
+        provider: &str,
+        token: &str,
+        unchecked: bool,
+    ) -> Result<Value, ApiErr> {
         if self.relay.is_some() {
             return Err(ApiErr::local(
                 "a Claude token is pasted on its own computer".to_string(),
             ));
         }
-        let body = serde_json::json!({ "provider": provider, "token": token });
+        let body =
+            serde_json::json!({ "provider": provider, "token": token, "unchecked": unchecked });
         self.post("/api/claude-token", Some(&body), CLAUDE_TOKEN_STORE_WAIT)
             .await
     }

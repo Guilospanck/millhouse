@@ -22,6 +22,19 @@ pub const HOW: &str = "On this computer run claude setup-token, then paste the t
 pub const CHECKING: &str = "checking the token…";
 /// After a stored token passed its check.
 pub const STORED: &str = "token stored · agents go on";
+/// Said after a pre-check that could not tell.
+pub const NOT_STORED: &str = "nothing stored";
+/// The key line while a request runs: only `esc` works.
+pub const CHECKING_KEYS: &str = "esc closes (the check goes on)";
+/// The server's status when its pre-check of a pasted token could not tell (nothing
+/// stored; the owner may store it anyway).
+pub const UNCHECKED_STATUS: u16 = 424;
+
+/// The answer [`ClaudeTokenBox::done`] reads as a pre-check that could not tell, from the
+/// server's error text.
+pub fn unchecked_answer(message: &str) -> Value {
+    serde_json::json!({ "precheck": "unchecked", "error": message })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClaudeTokenState {
@@ -32,6 +45,9 @@ pub enum ClaudeTokenState {
     Done(String),
     /// A refusal or an error (the field is cleared, the box stays).
     Failed(String),
+    /// The pre-check could not tell (no `claude` here, offline, a timeout): nothing was
+    /// stored; `y` stores the token kept in `pending` anyway.
+    Unchecked(String),
 }
 
 /// What a key in the box asks for.
@@ -43,8 +59,10 @@ pub enum BoxOut {
     Copy,
     /// `r`: check the token again.
     Check,
-    /// `enter` with a token: store it, then check it.
+    /// `enter` with a token: pre-check it, store it, then check it.
     Send(Secret),
+    /// `y` after a pre-check that could not tell: store it without one, then check it.
+    StoreAnyway(Secret),
 }
 
 pub struct ClaudeTokenBox {
@@ -53,6 +71,9 @@ pub struct ClaudeTokenBox {
     pub computer: String,
     pub field: Masked,
     pub state: ClaudeTokenState,
+    /// A copy of the token sent, kept until the answer: only a pre-check that could not
+    /// tell keeps it longer (for `y`). Zeroed when dropped.
+    pending: Option<Secret>,
 }
 
 /// The runner status's entry of `provider` (`claude_tokens`).
@@ -79,6 +100,7 @@ impl ClaudeTokenBox {
             computer: app.computer.clone(),
             field: Masked::default(),
             state: ClaudeTokenState::Idle,
+            pending: None,
         }
     }
 
@@ -129,10 +151,24 @@ impl ClaudeTokenBox {
             // The request runs on; only `esc` closes (its answer is then flashed).
             return if k.code == KeyCode::Esc {
                 self.field.clear();
+                self.pending = None;
                 BoxOut::Close
             } else {
                 BoxOut::Stay
             };
+        }
+        if k.modifiers.is_empty()
+            && k.code == KeyCode::Char('y')
+            && matches!(self.state, ClaudeTokenState::Unchecked(_))
+            && let Some(t) = self.pending.take()
+        {
+            self.state = ClaudeTokenState::Checking;
+            return BoxOut::StoreAnyway(t);
+        }
+        // Any other key leaves the offer to store unchecked.
+        self.pending = None;
+        if matches!(self.state, ClaudeTokenState::Unchecked(_)) && k.code != KeyCode::Esc {
+            self.state = ClaudeTokenState::Idle;
         }
         if k.modifiers.is_empty() {
             match k.code {
@@ -158,7 +194,9 @@ impl ClaudeTokenBox {
             }
             FormOut::Submit => {
                 self.state = ClaudeTokenState::Checking;
-                BoxOut::Send(self.field.take())
+                let t = self.field.take();
+                self.pending = Some(t.copy());
+                BoxOut::Send(t)
             }
             FormOut::None => {
                 if matches!(self.state, ClaudeTokenState::Failed(_)) {
@@ -169,14 +207,20 @@ impl ClaudeTokenBox {
         }
     }
 
-    /// The key line: what the keys do here. `enter stores` shows once a token is pasted.
+    /// The key line: the keys that work in this state. `enter stores` shows once a token
+    /// is pasted, `y stores it anyway` after a pre-check that could not tell.
     pub fn hint(&self) -> String {
+        if self.state == ClaudeTokenState::Checking {
+            return CHECKING_KEYS.into();
+        }
         if !self.local() {
             return "r checks again · esc closes".into();
         }
-        let mut h = String::from(
-            "c copies claude setup-token · r checks again · paste only (typing is off)",
-        );
+        let mut h = String::new();
+        if self.pending.is_some() && matches!(self.state, ClaudeTokenState::Unchecked(_)) {
+            h.push_str("y stores it anyway · ");
+        }
+        h.push_str("c copies claude setup-token · r checks again · paste only (typing is off)");
         if !self.field.is_empty() {
             h.push_str(" · backspace clears · enter stores");
         }
@@ -193,16 +237,35 @@ impl ClaudeTokenBox {
             self.state = ClaudeTokenState::Failed(self.elsewhere());
             return false;
         }
+        self.pending = None;
         self.field.paste_copied(text);
         self.state = ClaudeTokenState::Idle;
         self.field.take_refused()
     }
 
-    /// The answer of a store (`stored`) or a check: the server's `{state, reason}`, or
-    /// its error.
+    /// The answer of a store (`stored`) or a check: the server's `{state, reason}`, its
+    /// error (a refusal by the pre-check among them: nothing stored), or
+    /// [`unchecked_answer`] (the copy of the token is kept for `y`).
     pub fn done(&mut self, stored: bool, r: Result<Value, String>) {
         self.field.clear();
+        let unchecked = r
+            .as_ref()
+            .ok()
+            .filter(|v| v.get("precheck").and_then(Value::as_str) == Some("unchecked"))
+            .map(|v| {
+                v.get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string()
+            });
+        if unchecked.is_none() {
+            self.pending = None;
+        }
         self.state = match r {
+            _ if unchecked.is_some() => ClaudeTokenState::Unchecked(format!(
+                "{} · {NOT_STORED}",
+                unchecked.unwrap_or_default()
+            )),
             Err(e) => ClaudeTokenState::Failed(e),
             Ok(v) => {
                 let state = v.get("state").and_then(Value::as_str).unwrap_or("unknown");
@@ -315,6 +378,56 @@ mod tests {
         b.done(true, Err("osh refused it".into()));
         assert_eq!(b.state, ClaudeTokenState::Failed("osh refused it".into()));
         assert!(b.field.is_empty(), "an error clears the field");
+    }
+
+    #[test]
+    fn a_check_that_could_not_tell_keeps_the_token_for_y_only() {
+        let a = App::new();
+        let mut b = ClaudeTokenBox::open(&a);
+        b.paste("tok-test");
+        let BoxOut::Send(_) = b.key(key(KeyCode::Enter)) else {
+            panic!("not sent")
+        };
+        assert_eq!(b.hint(), CHECKING_KEYS);
+        b.done(
+            true,
+            Ok(unchecked_answer("could not check the token: offline")),
+        );
+        assert_eq!(
+            b.state,
+            ClaudeTokenState::Unchecked(
+                "could not check the token: offline · nothing stored".into()
+            )
+        );
+        assert!(
+            b.hint().starts_with("y stores it anyway · "),
+            "{}",
+            b.hint()
+        );
+        let BoxOut::StoreAnyway(s) = b.key(key(KeyCode::Char('y'))) else {
+            panic!("not stored anyway")
+        };
+        assert_eq!(s.expose(), "tok-test");
+        assert_eq!(b.state, ClaudeTokenState::Checking);
+        // The answer drops the copy: a second `y` stores nothing.
+        b.done(true, Ok(json!({"state": "ok", "reason": "OK"})));
+        assert_eq!(b.key(key(KeyCode::Char('y'))), BoxOut::Stay);
+        // A refusal keeps no copy and offers no `y`.
+        b.paste("tok-test");
+        b.key(key(KeyCode::Enter));
+        b.done(true, Err("this token was refused by Claude: 401".into()));
+        assert!(!b.hint().contains("y stores"), "{}", b.hint());
+        assert_eq!(b.key(key(KeyCode::Char('y'))), BoxOut::Stay);
+        // A new paste drops the offer too.
+        b.paste("tok-test");
+        b.key(key(KeyCode::Enter));
+        b.done(
+            true,
+            Ok(unchecked_answer("could not check the token: offline")),
+        );
+        b.paste("tok-new");
+        assert_eq!(b.state, ClaudeTokenState::Idle);
+        assert!(!b.hint().contains("y stores"), "{}", b.hint());
     }
 
     #[test]
