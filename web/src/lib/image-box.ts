@@ -142,7 +142,7 @@ export function sentLines(v: ImageConfirmed): string[] {
 export const waitsForImage = (t: Ticket): boolean => t.status === 'blocked' && t.blocked_kind === IMAGE_KIND
 
 /** The line under a project about its image: while it is made, the step; when it stopped, why;
- * else, when a toolchain needs an image (or `waits`: a ticket of it waits for one), `⚠ needs an image`. */
+ * else, when a toolchain needs an image (or `waits`: a ticket of it waits for one), `⚠ needs an image · T then b builds it`. */
 export function projectLine(p: ProjectEntry, waits: boolean): { warn: boolean; text: string } | null {
   const w = p.image_work
   if (w) {
@@ -154,7 +154,7 @@ export function projectLine(p: ProjectEntry, waits: boolean): { warn: boolean; t
     if (typeof w.error === 'string') return { warn: true, text: `⚠ image ${short}` }
   }
   const needs = (p.toolchains ?? []).some((t) => t.state === 'needs_image')
-  return needs || waits ? { warn: true, text: '⚠ needs an image' } : null
+  return needs || waits ? { warn: true, text: '⚠ needs an image · T then b builds it' } : null
 }
 
 /** The box for a preview; null when it lacks the project, the code or the Dockerfile. */

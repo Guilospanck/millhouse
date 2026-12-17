@@ -183,9 +183,9 @@ describe('image box', () => {
 
   it('the project line says what the image is doing', () => {
     const needs = { toolchains: [{ id: 'rust', source: 'owner', state: 'needs_image' }] } as never
-    expect(projectLine(needs, false)).toEqual({ warn: true, text: '⚠ needs an image' })
+    expect(projectLine(needs, false)).toEqual({ warn: true, text: '⚠ needs an image · T then b builds it' })
     expect(projectLine({ toolchains: [] } as never, false)).toBeNull()
-    expect(projectLine({} as never, true)).toEqual({ warn: true, text: '⚠ needs an image' })
+    expect(projectLine({} as never, true)).toEqual({ warn: true, text: '⚠ needs an image · T then b builds it' })
     const running = { ...(needs as object), image_work: { step: 'delete', running: true, image: 'i' } } as never
     expect(projectLine(running, false)).toEqual({ warn: false, text: '🧰 deleting the sandbox…' })
     const failed = { ...(needs as object), image_work: { step: 'build', running: false, image: 'i', error: 'e' } } as never

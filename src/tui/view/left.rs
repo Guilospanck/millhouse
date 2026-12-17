@@ -233,10 +233,19 @@ fn board_rows(app: &App, computer: &str, rows: &mut Vec<Row>) {
             } else {
                 theme::faint()
             };
-            rows.push(Row::new(Line::from(vec![
-                Span::raw("    "),
-                Span::styled(text, style),
-            ])));
+            let mut spans = vec![Span::raw("    ")];
+            // the hint is its own faint span, so a narrow column cuts it first
+            match text.strip_suffix(crate::tui::image_box::NEEDS_IMAGE_HINT) {
+                Some(warning) => {
+                    spans.push(Span::styled(warning.to_string(), style));
+                    spans.push(Span::styled(
+                        crate::tui::image_box::NEEDS_IMAGE_HINT,
+                        theme::faint(),
+                    ));
+                }
+                None => spans.push(Span::styled(text, style)),
+            }
+            rows.push(Row::new(Line::from(spans)));
         }
         if let Some(d) = app
             .projects

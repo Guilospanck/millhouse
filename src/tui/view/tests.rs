@@ -1224,6 +1224,32 @@ fn board_marks_tickets_and_projects_that_need_an_image() {
 }
 
 #[test]
+fn the_needs_an_image_hint_says_what_to_press_and_is_cut_before_the_warning() {
+    let mut a = app(vec![]);
+    a.set_projects(vec![json!({"name": "proj",
+        "toolchains": [{"id": "rust", "source": "owner", "state": "needs_image"}]})]);
+    let (b, _) = render(&a, &Layout::default(), 240, 30);
+    assert!(
+        body(&b).contains("⚠ needs an image · T then"),
+        "{}",
+        body(&b)
+    );
+    let rows = super::left::tree_rows(&a);
+    let line = rows
+        .into_iter()
+        .map(|r| r.line)
+        .find(|l| l.to_string().contains("needs an image"))
+        .unwrap();
+    assert!(
+        line.to_string()
+            .contains("⚠ needs an image · T then b builds it")
+    );
+    let cut = crate::tui::theme::fit_line(line, 24).to_string();
+    assert!(cut.contains("⚠ needs an image"), "{cut}");
+    assert!(!cut.contains("builds"), "{cut}");
+}
+
+#[test]
 fn a_run_waiting_for_its_sandbox_says_why_on_card_and_details() {
     let why = "waiting for sandbox mh-p-proj to finish being created";
     let mut a = app(vec![ticket("W-1", Status::Working)]);

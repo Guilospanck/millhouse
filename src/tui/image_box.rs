@@ -167,10 +167,14 @@ pub fn sent_lines(v: &Value) -> Vec<String> {
     ]
 }
 
+/// The warning under a project whose toolchain needs an image, and what to do about it.
+pub const NEEDS_IMAGE: &str = "⚠ needs an image";
+pub const NEEDS_IMAGE_HINT: &str = " · T then b builds it";
+
 /// The line under a project in the left part about its image, from its list entry:
 /// `(warn, text)`. While the image is made, the step; when it stopped, why; else, when a
 /// toolchain needs an image (or `waits`: a ticket of it waits for one), `⚠ needs an
-/// image`.
+/// image · T then b builds it`.
 pub fn project_line(entry: &Value, waits: bool) -> Option<(bool, String)> {
     if let Some(w) = entry.get("image_work").filter(|w| !w.is_null()) {
         let line = work_line(w)?;
@@ -186,7 +190,7 @@ pub fn project_line(entry: &Value, waits: bool) -> Option<(bool, String)> {
     let needs = entry["toolchains"]
         .as_array()
         .is_some_and(|a| a.iter().any(|t| t["state"].as_str() == Some("needs_image")));
-    (needs || waits).then(|| (true, "⚠ needs an image".to_string()))
+    (needs || waits).then(|| (true, format!("{NEEDS_IMAGE}{NEEDS_IMAGE_HINT}")))
 }
 
 /// Whether `t` waits for a new image.
@@ -715,12 +719,12 @@ mod tests {
         let needs = json!({"toolchains": [{"id": "rust", "state": "needs_image"}]});
         assert_eq!(
             project_line(&needs, false),
-            Some((true, "⚠ needs an image".into()))
+            Some((true, "⚠ needs an image · T then b builds it".into()))
         );
         assert_eq!(project_line(&json!({"toolchains": []}), false), None);
         assert_eq!(
             project_line(&json!({}), true),
-            Some((true, "⚠ needs an image".into()))
+            Some((true, "⚠ needs an image · T then b builds it".into()))
         );
         let mut v = needs.clone();
         v["image_work"] = json!({"step": "delete", "running": true, "image": "i"});

@@ -37,8 +37,8 @@ describe('the left part, as the terminal app draws it', () => {
       null,
       none,
     )
-    expect(a.image).toEqual({ warn: true, text: '⚠ needs an image' })
-    expect(b.image).toEqual({ warn: true, text: '⚠ needs an image' })
+    expect(a.image).toEqual({ warn: true, text: '⚠ needs an image · T then b builds it' })
+    expect(b.image).toEqual({ warn: true, text: '⚠ needs an image · T then b builds it' })
     expect(c.image).toEqual({ warn: false, text: '🧰 building the image i…' })
     expect(list).toContain('r.image')
   })
