@@ -513,6 +513,21 @@
       "web": "web/src/lib/image-box.ts"
     },
     {
+      "rule": "image box look: leads with one plain sentence on what the project needs and why (the server's summary; an older server's `needs <id>: <reason>` lines stand in), then each answer as a bold key and title with one or two short faint lines of what it does (the server's blurb; the numbered steps stand in for an older server); what an answer loses stays visible in the failed colour, a refusal too; the image, sandbox, Dockerfile, checks and each answer's steps and keeps are hidden until i shows them in place (i details / i hide in the key line; i is typed text while the delete is armed); a move that stopped is a failed-colour line, work running a normal one",
+      "rust": "src/tui/image_box.rs",
+      "web": "web/src/lib/image-box.ts"
+    },
+    {
+      "rule": "image box Dockerfile highlighting: instruction keywords (FROM, RUN, USER, ENV, COPY, WORKDIR, ARG, ...) in the accent colour, bold, only at the start of an instruction; comment lines faint; a trailing \\, && and || faint; quoted strings in the code colour; the rest normal; the line's own indent and inner spaces are kept and a wrapped row hangs under the text, indented past it",
+      "rust": "src/tui/dockerfile.rs",
+      "web": "web/src/lib/dockerfile.ts"
+    },
+    {
+      "rule": "image box width: grows with the screen up to 96 columns in the terminal app (the web dialog up to 820 px), one column of air inside the frame",
+      "rust": "src/tui/view/overlay.rs",
+      "web": "web/src/lib/ImageBox.svelte"
+    },
+    {
       "rule": "image box delete: d only arms delete and recreate; the sandbox's name is typed and enter sends it, another name says so and sends nothing, esc goes back to the answers; a refused delete or a preview without a sandbox name does not arm",
       "rust": "src/tui/image_box.rs",
       "web": "web/src/lib/image-box.ts"

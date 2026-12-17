@@ -245,6 +245,8 @@ export interface ImageChoice {
   answer: string
   key: string
   steps: string[]
+  /** One or two short lines on what the answer does; absent from an older server. */
+  blurb?: string[]
   keeps: string[]
   loses: string[]
   refused?: string
@@ -257,6 +259,8 @@ export interface ImagePreview {
   sandbox_exists: boolean
   projects?: string[]
   needs: { id: string; why: string }[]
+  /** The decision in plain words; empty or absent from an older server (or for a need without plain words). */
+  summary?: string
   image: string
   tag: string
   base: string

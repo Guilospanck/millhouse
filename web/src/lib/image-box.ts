@@ -1,9 +1,11 @@
 // The image box's rules: what building a project's new sandbox image does, from the server's
 // preview, and the owner's answer. Mirrors src/tui/image_box.rs: the same lines, keys (each
-// answer's own, j/k scroll, escape closes), work lines and project line. `d` only arms the
+// answer's own, `i` shows or hides the details, j/k scroll, escape closes), work lines and project line. `d` only arms the
 // delete (the box opens by itself, so a key meant for the board can land here): the
 // sandbox's name is typed and enter sends it; escape goes back to the answers.
 import { clean } from './project-actions'
+import { highlight } from './dockerfile'
+import type { DockerClass } from './dockerfile'
 import { cleanLines, oneLine } from './rich'
 import type { ImageConfirmed, ImagePreview, ImageWork, ProjectEntry, Ticket } from './types'
 
@@ -14,10 +16,29 @@ export interface Choice {
   answer: string
   key: string
   steps: string[]
+  /** One or two short lines on what the answer does (the server's); empty from an older server, then the steps stand in. */
+  blurb: string[]
   keeps: string[]
   loses: string[]
   refused: string | null
 }
+
+/** How a piece of the box's text is drawn. */
+export type Sty = 'text' | 'bright' | 'faint' | 'failed' | 'keyword' | 'str'
+
+export interface Seg {
+  sty: Sty
+  text: string
+}
+
+/** One line of the box: its pieces (the indent is the first) and the column wrapped rows start at. */
+export interface BoxLine {
+  segs: Seg[]
+  hang: number
+}
+
+/** The line as plain text. */
+export const plain = (l: BoxLine): string => l.segs.map((s) => s.text).join('')
 
 /** The answer that deletes the sandbox: armed first, then confirmed by its typed name. */
 export const DELETE_ANSWER = 'delete and recreate'
@@ -40,12 +61,18 @@ export interface ImageBox {
   base: string
   built: boolean
   dockerfile: string[]
+  /** The decision in plain words (the server's); null from an older server. */
+  summary: string | null
   verify: string[]
   notes: string[]
   problem: string | null
   choices: Choice[]
   code: string
   work: string | null
+  /** The work stopped on an error (its line is drawn in the failed colour). */
+  workFailed: boolean
+  /** `i` opened the details. */
+  details: boolean
   scroll: number
   phase: Phase
   error: string | null
@@ -179,6 +206,7 @@ export function imageBox(v: ImagePreview): ImageBox | null {
       answer: clean(c.answer),
       key: c.key[0],
       steps: strs(c.steps),
+      blurb: strs(c.blurb),
       keeps: strs(c.keeps),
       loses: strs(c.loses),
       refused: typeof c.refused === 'string' ? clean(c.refused) : null,
@@ -191,13 +219,21 @@ export function imageBox(v: ImagePreview): ImageBox | null {
     tag: clean(v.tag ?? ''),
     base: clean(v.base ?? ''),
     built: v.built === true,
-    dockerfile: v.dockerfile.replace(/\n$/, '').split('\n').map(clean),
+    // the lines keep their indent (a continuation line starts with a space)
+    dockerfile: v.dockerfile
+      .replace(/\n$/, '')
+      .split('\n')
+      // eslint-disable-next-line no-control-regex
+      .map((l) => l.replace(/[\u0000-\u001f\u007f-\u009f]/g, '').trimEnd()),
+    summary: typeof v.summary === 'string' && clean(v.summary) !== '' ? clean(v.summary) : null,
     verify: strs(v.verify),
     notes: strs(v.notes),
     problem: typeof v.problem === 'string' ? clean(v.problem) : null,
     choices,
     code: clean(v.confirm_code),
     work: v.work ? workLine(v.work) : null,
+    workFailed: typeof v.work?.error === 'string',
+    details: false,
     scroll: 0,
     phase: { kind: 'choosing' },
     error: null,
@@ -210,7 +246,7 @@ export function imageHint(b: ImageBox): string {
     return b.sandbox !== '' && b.phase.typed === b.sandbox ? 'enter deletes and recreates · esc goes back' : "type the sandbox's name · esc goes back"
   }
   // an answer the server refused is not offered here: its reason is in the text
-  return [...b.choices.filter((c) => c.refused === null).map((c) => `${c.key} ${label(c.answer).toLowerCase()}`), 'j/k scroll', 'esc closes'].join(' · ')
+  return [...b.choices.filter((c) => c.refused === null).map((c) => `${c.key} ${label(c.answer).toLowerCase()}`), b.details ? 'i hide' : 'i details', 'j/k scroll', 'esc closes'].join(' · ')
 }
 
 /** A key in the box. */
@@ -222,6 +258,8 @@ export function imageKey(b: ImageBox, key: string): { box: ImageBox; out: Out } 
   switch (key) {
     case 'Escape':
       return { box: b, out: { kind: 'close' } }
+    case 'i':
+      return { box: { ...b, details: !b.details }, out: none }
     case 'ArrowDown':
     case 'j':
       return { box: { ...b, scroll: b.scroll + 1 }, out: none }
@@ -272,36 +310,68 @@ export function armedLines(b: ImageBox): string[] {
   return v
 }
 
-/** Every line of the box's text, top to bottom. */
-export function imageLines(b: ImageBox): string[] {
-  const v: string[] = []
-  for (const n of b.needs) v.push(`needs ${n}`)
-  v.push(`image: ${b.tag} (${b.built ? 'built' : 'not built yet'}), from ${b.base}`)
-  v.push(b.sandboxExists ? `sandbox: ${b.sandbox} exists` : `sandbox: ${b.sandbox} does not exist yet`)
-  for (const n of b.notes) v.push(`note: ${n}`)
-  if (b.problem !== null) v.push(`osh refused the Dockerfile: ${b.problem}`)
-  v.push('')
-  v.push('Dockerfile:')
-  for (const l of b.dockerfile) v.push(`  ${l}`)
-  if (b.verify.length > 0) v.push(`checked in the new image: ${b.verify.join(' ; ')}`)
+const line = (indent: number, hang: number, sty: Sty, text: string): BoxLine => ({ segs: [{ sty: 'text', text: ' '.repeat(indent) }, { sty, text }], hang })
+
+const styOf = (c: DockerClass): Sty => (c === 'keyword' ? 'keyword' : c === 'str' ? 'str' : c === 'comment' || c === 'joint' ? 'faint' : 'text')
+
+/** The details `i` shows: image, sandbox, Dockerfile, checks, then each answer's steps and what it keeps. */
+function detailLines(b: ImageBox): BoxLine[] {
+  const LABEL = 9
+  const labelLine = (label: string, value: string): BoxLine => ({
+    segs: [{ sty: 'text', text: label.padEnd(LABEL) }, { sty: 'faint', text: value }],
+    hang: LABEL,
+  })
+  const v: BoxLine[] = [line(0, 0, 'text', '')]
+  v.push(labelLine('image', `${b.tag} (${b.built ? 'built' : 'not built yet'}), from ${b.base}`))
+  v.push(labelLine('sandbox', b.sandboxExists ? `${b.sandbox} exists` : `${b.sandbox} does not exist yet`))
+  if (b.verify.length > 0) v.push(labelLine('checks', b.verify.join(' ; ')))
+  v.push(line(0, 0, 'text', 'Dockerfile'))
+  highlight(b.dockerfile).forEach((parts, i) => {
+    const l = b.dockerfile[i]
+    const lead = l.length - l.trimStart().length
+    v.push({ segs: [{ sty: 'text', text: '    ' }, ...parts.map(([c, text]) => ({ sty: styOf(c), text }))], hang: 4 + lead + 2 })
+  })
   for (const c of b.choices) {
-    v.push('')
-    v.push(`${c.key} ${label(c.answer)}`)
-    c.steps.forEach((s, i) => v.push(`  ${i + 1}. ${s}`))
-    for (const l of c.loses) v.push(`  loses: ${l}`)
-    for (const k of c.keeps) v.push(`  keeps: ${k}`)
-    if (c.refused !== null) v.push(`  ${c.refused}`)
-  }
-  if (b.choices.length === 0 && b.work === null) {
-    v.push('')
-    v.push('no answer is open now')
-  }
-  if (b.work !== null) {
-    v.push('')
-    v.push(b.work)
+    v.push(line(0, 0, 'text', ''))
+    v.push(line(0, 0, 'text', `${c.key} ${label(c.answer)}, step by step`))
+    c.steps.forEach((s, i) => v.push(line(2, 5, 'faint', `${i + 1}. ${s}`)))
+    for (const k of c.keeps) v.push(line(2, 9, 'faint', `keeps: ${k}`))
   }
   return v
 }
+
+/** Every line of the box, top to bottom: the decision, each answer with what it does, then the work and,
+ * once `i` opened them, the details. */
+export function imageBody(b: ImageBox): BoxLine[] {
+  const v: BoxLine[] = []
+  if (b.summary !== null) v.push(line(0, 0, 'text', b.summary))
+  // an older server: what each toolchain needs and why, as it says
+  else for (const n of b.needs) v.push(line(0, 2, 'text', `needs ${n}`))
+  for (const n of b.notes) v.push(line(0, 6, 'faint', `note: ${n}`))
+  if (b.problem !== null) v.push(line(0, 2, 'failed', `osh refused the Dockerfile: ${b.problem}`))
+  for (const c of b.choices) {
+    v.push(line(0, 0, 'text', ''))
+    v.push(line(0, 2, 'bright', `${c.key} ${label(c.answer)}`))
+    // an older server: the steps say what happens
+    if (c.blurb.length === 0) c.steps.forEach((s, i) => v.push(line(2, 5, 'faint', `${i + 1}. ${s}`)))
+    for (const t of c.blurb) v.push(line(2, 2, 'faint', t))
+    for (const l of c.loses) v.push(line(2, 2, 'failed', `loses: ${l}`))
+    if (c.refused !== null) v.push(line(2, 2, 'failed', c.refused))
+  }
+  if (b.choices.length === 0 && b.work === null) {
+    v.push(line(0, 0, 'text', ''))
+    v.push(line(0, 0, 'text', 'no answer is open now'))
+  }
+  if (b.work !== null) {
+    v.push(line(0, 0, 'text', ''))
+    v.push(line(0, 0, b.workFailed ? 'failed' : 'text', b.work))
+  }
+  if (b.details) v.push(...detailLines(b))
+  return v
+}
+
+/** The box's text as plain lines (the tests' view of `imageBody`). */
+export const imageLines = (b: ImageBox): string[] => imageBody(b).map(plain)
 
 /** The ticket (of `shown`: the drawer's, then the cursor's) whose image box opens by itself:
  * once for each ticket that waits for an image, never over another box or in a session. */

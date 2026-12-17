@@ -3,7 +3,7 @@
   import Pane from './Pane.svelte'
   import Rich from './Rich.svelte'
   import { dialogFocus } from './dialog-focus'
-  import { MAX_TYPED, armedLines, imageHint, imageKey, imageLines, imageTyped, label } from './image-box'
+  import { MAX_TYPED, armedLines, imageBody, imageHint, imageKey, imageTyped, label } from './image-box'
   import type { ImageBox, Out } from './image-box'
 
   let { box, onchange, onconfirm, onclose }: {
@@ -52,13 +52,11 @@
     act(r.out)
   }
 
-  const lines = $derived(imageLines(box))
-  const tone = (l: string) =>
-    l.startsWith('  loses:') || l.startsWith('osh refused') ? 'err' : l.startsWith('note:') ? 'faint' : l.startsWith('  ') ? '' : 'head'
+  const lines = $derived(imageBody(box))
 </script>
 
 <div class="scrim" role="presentation" onclick={onclose}></div>
-<div class="dlg">
+<div class="dlg wide">
   <Pane title={`new image for ${box.project}`} class="dlgp">
     {#snippet right()}esc{/snippet}
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions, a11y_no_noninteractive_tabindex -->
@@ -73,7 +71,7 @@
       onkeydown={keydown}
     >
       <div class="text" bind:this={body}>
-        {#each lines as l, i (i)}<div class="line {tone(l)}">{#if l}<Rich text={l} />{:else}{' '}{/if}</div>{/each}
+        {#each lines as l, i (i)}<div class="line" style:padding-left={`${l.hang}ch`} style:text-indent={`-${l.hang}ch`}>{#each l.segs as s, j (j)}<span class={s.sty}>{s.text}</span>{:else}{' '}{/each}</div>{/each}
       </div>
       {#if box.error}<p class="err" role="alert"><Rich text={box.error} /></p>{/if}
       {#if box.phase.kind === 'armed'}
@@ -137,18 +135,30 @@
     overflow-y: auto;
     font-family: var(--mono, monospace);
   }
+  /* a row is its pieces as they are (spaces kept); a wrapped row hangs under the text (padding and a negative indent) */
   .line {
     white-space: pre-wrap;
+    overflow-wrap: anywhere;
     margin: 0;
+    min-height: 1.45em;
   }
-  .line.head {
+  .bright {
     color: var(--bright, inherit);
+    font-weight: bold;
   }
-  .line.faint {
+  .faint {
     color: var(--faint);
   }
-  .line.err,
+  .failed,
   .err {
     color: var(--fail, #d55);
+  }
+  /* Dockerfile: instruction keywords (the accent of the terminal app: --you), strings (--code) */
+  .keyword {
+    color: var(--you);
+    font-weight: bold;
+  }
+  .str {
+    color: var(--code);
   }
 </style>

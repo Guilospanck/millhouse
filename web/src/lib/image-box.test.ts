@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { NEEDS_IMAGE_HINT, needsImageHint, armedLines, autoOpenTarget, imageBox, imageKey, imageLines, imageHint, imageTyped, projectLine, sentLines, waitsForImage, workLine } from './image-box'
+import { NEEDS_IMAGE_HINT, needsImageHint, armedLines, autoOpenTarget, imageBody, imageBox, imageKey, imageLines, imageHint, imageTyped, projectLine, sentLines, waitsForImage, workLine } from './image-box'
 import type { ImagePreview, Ticket } from './types'
 
 // The cases of src/tui/image_box.rs tests.
@@ -10,16 +10,25 @@ function preview(exists: boolean): ImagePreview {
           answer: 'delete and recreate',
           key: 'd',
           steps: ['build the image mh-tc-1:latest (downloads a lot)', 'delete mh-p-bob'],
+          blurb: ['Builds a new sandbox image with a C compiler (downloads a lot). Deletes mh-p-bob with everything in it.'],
           keeps: ['branches already pushed'],
           loses: ['everything in /sandbox of mh-p-bob'],
         }
-      : { answer: 'build', key: 'y', steps: ['build the image mh-tc-1:latest (downloads a lot)'], keeps: [], loses: [] },
-    { answer: 'run without it', key: 'n', steps: ['stop asking for rust'], keeps: ['mh-p-bob as it is'], loses: [] },
+      : {
+          answer: 'build',
+          key: 'y',
+          steps: ['build the image mh-tc-1:latest (downloads a lot)'],
+          blurb: ['Builds a new sandbox image with a C compiler (downloads a lot).'],
+          keeps: [],
+          loses: [],
+        },
+    { answer: 'run without it', key: 'n', steps: ['stop asking for rust'], blurb: ['Stops asking for rust (T adds it back).'], keeps: ['mh-p-bob as it is'], loses: [] },
   ]
   return {
     project: 'bob',
     sandbox: 'mh-p-bob',
     sandbox_exists: exists,
+    summary: "bob's agents need Rust. Rust needs a C compiler, which the standard sandbox does not have.",
     needs: [{ id: 'rust', why: 'cargo needs a C linker (cc), which needs root' }],
     image: 'mh-tc-1',
     tag: 'mh-tc-1:latest',
@@ -36,28 +45,107 @@ function preview(exists: boolean): ImagePreview {
 }
 
 describe('image box', () => {
-  it('shows the whole Dockerfile and each answer', () => {
+  it('leads with the decision and each answer and hides the details', () => {
     const b = imageBox(preview(false))!
     expect(b.code).toBe('c0de1234')
     const text = imageLines(b).join('\n')
     for (const want of [
-      'needs rust: cargo needs a C linker (cc), which needs root',
-      'image: mh-tc-1:latest (not built yet), from claude-code:latest',
-      'sandbox: mh-p-bob does not exist yet',
-      '  FROM claude-code:latest',
-      '  USER node',
+      "bob's agents need Rust. Rust needs a C compiler, which the standard sandbox does not have.",
       'y Build',
-      '  1. build the image mh-tc-1:latest (downloads a lot)',
+      '  Builds a new sandbox image with a C compiler (downloads a lot).',
       'n Run without it',
+      '  Stops asking for rust (T adds it back).',
     ]) {
       expect(text).toContain(want)
     }
-    expect(imageHint(b)).toBe('y build · n run without it · j/k scroll · esc closes')
+    // the jargon reason, the Dockerfile, the image and the steps wait for i
+    for (const hidden of ['cargo needs a C linker', 'FROM claude-code', 'mh-tc-1:latest', '1. build the image', 'keeps:']) {
+      expect(text).not.toContain(hidden)
+    }
+    expect(imageHint(b)).toBe('y build · n run without it · i details · j/k scroll · esc closes')
     const d = imageLines(imageBox(preview(true))!).join('\n')
     expect(d).toContain('d Delete and recreate')
     expect(d).toContain('  loses: everything in /sandbox of mh-p-bob')
     expect(d).not.toContain('y Build')
     expect(imageBox({ project: 'bob' } as ImagePreview)).toBeNull()
+  })
+
+  it('i opens the details in place and hides them again', () => {
+    let b = imageBox(preview(false))!
+    const closed = imageLines(b)
+    const r = imageKey(b, 'i')
+    expect(r.out).toEqual({ kind: 'none' })
+    b = r.box
+    expect(b.details).toBe(true)
+    expect(imageHint(b)).toContain('i hide')
+    const open = imageLines(b)
+    expect(open.slice(0, closed.length)).toEqual(closed)
+    const text = open.join('\n')
+    for (const want of [
+      'image    mh-tc-1:latest (not built yet), from claude-code:latest',
+      'sandbox  mh-p-bob does not exist yet',
+      'checks   cargo --version && cc --version',
+      'Dockerfile',
+      '    FROM claude-code:latest',
+      '    USER root',
+      '    USER node',
+      'y Build, step by step',
+      '  1. build the image mh-tc-1:latest (downloads a lot)',
+      '  keeps: ',
+    ]) {
+      expect(text).toContain(want)
+    }
+    b = imageKey(b, 'i').box
+    expect(b.details).toBe(false)
+    expect(imageLines(b)).toEqual(closed)
+    // while the delete is armed i is typed text
+    let a = imageBox(preview(true))!
+    a = imageKey(a, 'd').box
+    a = imageKey(a, 'i').box
+    expect(a.details).toBe(false)
+    expect(a.phase).toEqual({ kind: 'armed', typed: 'i', wrong: false })
+  })
+
+  it('keeps the Dockerfile indent and gives each piece its class', () => {
+    const v = preview(false)
+    v.dockerfile = '# c\nFROM x\nRUN a \\\n && b\n  USER node\n'
+    let b = imageBox(v)!
+    b = imageKey(b, 'i').box
+    const body = imageBody(b)
+    const lines = body.map((l) => l.segs.map((s) => s.text).join(''))
+    expect(lines).toContain('     && b')
+    expect(lines).toContain('      USER node')
+    const from = body[lines.indexOf('    FROM x')]
+    expect(from.segs.filter((s) => s.sty === 'keyword').map((s) => s.text)).toEqual(['FROM'])
+    const cm = body[lines.indexOf('    # c')]
+    expect(cm.segs.filter((s) => s.sty === 'faint').map((s) => s.text)).toEqual(['# c'])
+    const and = body[lines.indexOf('     && b')]
+    expect(and.segs.filter((s) => s.sty === 'faint').map((s) => s.text)).toEqual(['&&'])
+    // a wrapped row hangs under the text, indent kept
+    expect(and.hang).toBe(4 + 1 + 2)
+  })
+
+  it('an older server without summary or blurb shows the needs and the steps', () => {
+    const v = preview(false)
+    delete v.summary
+    v.choices.forEach((c) => delete c.blurb)
+    const text = imageLines(imageBox(v)!).join('\n')
+    expect(text).toContain('needs rust: cargo needs a C linker (cc), which needs root')
+    expect(text).toContain('  1. build the image mh-tc-1:latest (downloads a lot)')
+  })
+
+  it('a stopped move shows its line in the failed colour', () => {
+    const v = preview(false)
+    v.choices = []
+    v.work = { step: 'import', running: false, image: 'i', error: 'the import failed: manifest differs' } as never
+    const body = imageBody(imageBox(v)!)
+    const last = body[body.length - 1]
+    expect(last.segs[last.segs.length - 1].sty).toBe('failed')
+    expect(last.segs.map((s) => s.text).join('')).toContain('stopped while unpacking the archive')
+    v.work = { step: 'build', running: true, image: 'i' } as never
+    const run = imageBody(imageBox(v)!)
+    expect(run[run.length - 1].segs[1].sty).toBe('text')
+    expect(imageLines(imageBox(v)!).join('\n')).not.toContain('no answer is open now')
   })
 
   it('keys send an offered answer, scroll and close', () => {
@@ -170,13 +258,14 @@ describe('image box', () => {
       answer: 'build and move',
       key: 'y',
       steps: ['stop every agent of mh-p-bob (bob/T-0002); its open sessions close', 'archive /sandbox of mh-p-bob on this computer and check it'],
+      blurb: ['Stops the agents of mh-p-bob, moves its home into mh-p-bob made again from it.'],
       keeps: ['questions waiting for you'],
       loses: ['anything installed outside /sandbox in mh-p-bob (system packages, /tmp)'],
     })
-    const b = imageBox(v)!
-    const text = imageLines(b).join('\n')
-    expect(text).toContain('y Build and move')
-    expect(text).toContain('  2. archive /sandbox of mh-p-bob')
+    let b = imageBox(v)!
+    expect(imageLines(b).join('\n')).toContain('y Build and move')
+    b = imageKey(b, 'i').box
+    expect(imageLines(b).join('\n')).toContain('  2. archive /sandbox of mh-p-bob')
     expect(imageHint(b).startsWith('y build and move · d delete and recreate')).toBe(true)
     expect(imageKey(b, 'y').out).toEqual({ kind: 'confirm', answer: 'build and move' })
   })

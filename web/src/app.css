@@ -99,6 +99,11 @@ kbd {
   width: min(640px, 94vw);
 }
 
+/* the image box grows on a wide screen (96 columns in the terminal app) */
+.dlg.wide {
+  width: min(820px, 94vw);
+}
+
 .dlg.narrow {
   width: min(520px, 94vw);
 }
