@@ -1,8 +1,10 @@
 //! The pre-check of a pasted Claude token, before anything is stored: this computer's own
-//! `claude -p` (the smoke test's request and flags) with the token only in its environment
-//! (`CLAUDE_CODE_OAUTH_TOKEN`), in an empty private home and config folder made for the
-//! one call and removed after it, so the owner's own Claude login is never read or
-//! changed. Its output is classified like the sandbox check's
+//! `claude -p` (the smoke test's request and flags), in an empty private home and config
+//! folder made for the one call and removed after it, so the owner's own Claude login is
+//! never read or changed. The token is in neither its arguments nor its environment (both
+//! readable by the same user, `ps -E`): Claude Code reads it from an inherited pipe whose
+//! descriptor `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR` names ([`TOKEN_FD`]); millhouse
+//! writes it into the pipe, never to disk. Its output is classified like the sandbox check's
 //! ([`crate::claude_login::classify`]): `ok` works, a login error is a refusal, anything
 //! else (no `claude` here, no network, a timeout, a usage limit) could not tell.
 
@@ -38,6 +40,9 @@ pub const CHECK_ARGS: &[&str] = &[
     "--strict-mcp-config",
     "--disable-slash-commands",
 ];
+
+/// The descriptor the child reads the token from.
+pub const TOKEN_FD: i32 = 3;
 
 /// The most the pre-check runs before it is stopped.
 pub const PRECHECK_SECS: u64 = 60;
@@ -83,7 +88,7 @@ impl HostClaude {
         }
     }
 
-    /// Run the check with `token`. The token goes only into the child's environment.
+    /// Run the check with `token`. The token goes only into a pipe the child inherits.
     pub async fn check(&self, token: &str) -> Precheck {
         let Some(program) = self.places.find(Path::new("claude")) else {
             return Precheck::Unchecked(
@@ -108,6 +113,12 @@ impl HostClaude {
                 return Precheck::Unchecked(format!("cannot make a private folder: {e}"));
             }
         }
+        // The token into a pipe (close-on-exec at both ends; the read end becomes the
+        // child's descriptor 3 only). It fits the pipe's buffer: at most MAX_PASTED bytes.
+        let reader = match token_pipe(token) {
+            Ok(r) => r,
+            Err(e) => return Precheck::Unchecked(format!("cannot pass the token to claude: {e}")),
+        };
         let mut cmd = tokio::process::Command::new(&program);
         cmd.args(CHECK_ARGS)
             .env_clear()
@@ -117,7 +128,10 @@ impl HostClaude {
             .env("TMPDIR", dir.path())
             .env("DISABLE_AUTOUPDATER", "1")
             .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
-            .env("CLAUDE_CODE_OAUTH_TOKEN", token)
+            .env(
+                "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+                TOKEN_FD.to_string(),
+            )
             .current_dir(&home)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -126,13 +140,31 @@ impl HostClaude {
         if let Some(p) = &self.places.path {
             cmd.env("PATH", p);
         }
-        #[cfg(unix)]
         cmd.process_group(0);
-        let child = match cmd.spawn() {
+        {
+            use std::os::fd::AsRawFd;
+            let fd = reader.as_raw_fd();
+            // SAFETY: only async-signal-safe calls (dup2, fcntl) between fork and exec.
+            unsafe {
+                cmd.pre_exec(move || {
+                    let r = if fd == TOKEN_FD {
+                        libc::fcntl(fd, libc::F_SETFD, 0)
+                    } else {
+                        libc::dup2(fd, TOKEN_FD)
+                    };
+                    if r < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let child = cmd.spawn();
+        drop(reader);
+        let child = match child {
             Ok(c) => c,
             Err(e) => return Precheck::Unchecked(format!("could not run claude: {e}")),
         };
-        #[cfg(unix)]
         let group = child.id();
         let out = tokio::time::timeout(self.limit, child.wait_with_output()).await;
         let out = match out {
@@ -140,7 +172,6 @@ impl HostClaude {
             Ok(Err(e)) => return Precheck::Unchecked(format!("could not run claude: {e}")),
             Err(_) => {
                 // The child is killed when its future drops; its helpers go with the group.
-                #[cfg(unix)]
                 if let Some(pid) = group.and_then(|p| i32::try_from(p).ok()) {
                     // SAFETY: a plain kill(2) of the group this call made.
                     unsafe { libc::kill(-pid, libc::SIGKILL) };
@@ -164,6 +195,32 @@ impl HostClaude {
             TokenState::Bad => Precheck::Refused(reason),
             TokenState::Unknown => Precheck::Unchecked(reason),
         }
+    }
+}
+
+/// A pipe holding `token`, its write end closed: the read end.
+fn token_pipe(token: &str) -> std::io::Result<std::io::PipeReader> {
+    use std::io::Write;
+    let (reader, mut writer) = std::io::pipe()?;
+    writer.write_all(token.as_bytes())?;
+    drop(writer);
+    Ok(reader)
+}
+
+/// What checks a pasted token: [`HostClaude`], a fake in tests.
+pub trait TokenPrecheck: Send + Sync {
+    fn precheck<'a>(
+        &'a self,
+        token: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Precheck> + Send + 'a>>;
+}
+
+impl TokenPrecheck for HostClaude {
+    fn precheck<'a>(
+        &'a self,
+        token: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Precheck> + Send + 'a>> {
+        Box::pin(self.check(token))
     }
 }
 
@@ -198,8 +255,9 @@ mod tests {
     const BAD_JSON: &str = r#"{"type":"result","is_error":true,"api_error_status":401,"api_error_type":"authentication_error","result":"Failed to authenticate. API Error: 401 OAuth access token is invalid."}"#;
 
     /// A fake `claude` in its own folder: it records its argv, `HOME`, `CLAUDE_CONFIG_DIR`,
-    /// its working folder and the token variable into `record`, then prints `stdout`
-    /// and exits with `code` (after `sleep` seconds).
+    /// its working folder, the descriptor variable and what it reads from that descriptor
+    /// into `record`, its whole environment into `record.env`, then prints `stdout` and
+    /// exits with `code` (after `sleep` seconds).
     fn fake(dir: &Path, stdout: &str, code: i32, sleep: u32) -> (HostClaude, PathBuf) {
         use std::os::unix::fs::PermissionsExt;
         let bin = dir.join("bin");
@@ -207,7 +265,8 @@ mod tests {
         let record = dir.join("record");
         let script = format!(
             "#!/bin/sh\n{{ printf 'argv:'; for a in \"$@\"; do printf ' [%s]' \"$a\"; done; printf '\\n'\n\
-             printf 'home=%s\\nconfig=%s\\npwd=%s\\ntoken=%s\\nkey=%s\\n' \"$HOME\" \"$CLAUDE_CONFIG_DIR\" \"$(pwd)\" \"$CLAUDE_CODE_OAUTH_TOKEN\" \"$ANTHROPIC_API_KEY\"; }} > '{}'\n\
+             printf 'home=%s\\nconfig=%s\\npwd=%s\\nfdvar=%s\\nfd=%s\\nkey=%s\\n' \"$HOME\" \"$CLAUDE_CONFIG_DIR\" \"$(pwd)\" \"$CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR\" \"$(cat <&3)\" \"$ANTHROPIC_API_KEY\"; }} > '{0}'\n\
+             /usr/bin/env > '{0}.env'\n\
              sleep {sleep}\nprintf '%s\\n' '{stdout}'\nexit {code}\n",
             record.display()
         );
@@ -237,7 +296,7 @@ mod tests {
     const TOKEN: &str = "sk-ant-oat01-precheck-test-value";
 
     #[tokio::test]
-    async fn a_working_token_goes_by_env_into_a_private_home() {
+    async fn a_working_token_goes_by_a_pipe_into_a_private_home() {
         let d = tempfile::tempdir().unwrap();
         let (h, record) = fake(d.path(), OK_JSON, 0, 0);
         assert_eq!(h.check(TOKEN).await, Precheck::Works);
@@ -248,7 +307,16 @@ mod tests {
             argv.contains("[-p] [reply with OK] [--model] [haiku] [--tools] []"),
             "{argv}"
         );
-        assert_eq!(field(&r, "token"), TOKEN);
+        // Read from descriptor 3; in neither argv nor the environment.
+        assert_eq!(field(&r, "fdvar"), "3");
+        assert_eq!(field(&r, "fd"), TOKEN);
+        let environ = std::fs::read_to_string(record.with_extension("env")).unwrap();
+        assert!(
+            environ.contains("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR=3"),
+            "{environ}"
+        );
+        assert!(!environ.contains(TOKEN), "the token is in the environment");
+        assert!(!environ.contains("CLAUDE_CODE_OAUTH_TOKEN="), "{environ}");
         assert_eq!(field(&r, "key"), "", "an API key reached the check");
         let (home, config) = (field(&r, "home"), field(&r, "config"));
         let owner = std::env::var("HOME").unwrap_or_default();
@@ -306,6 +374,22 @@ mod tests {
             Precheck::Unchecked("claude did not answer in 1 s".into())
         );
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// Manual, against this computer's real `claude` and the network: a fake token passed
+    /// on the pipe comes back as a login error, so Claude Code really reads it there (with
+    /// no token at all it says `Not logged in`, which is no login error).
+    /// `cargo test --lib real_claude_reads_the_token_from_the_pipe -- --ignored`
+    #[tokio::test]
+    #[ignore = "runs the real claude over the network"]
+    async fn real_claude_reads_the_token_from_the_pipe() {
+        let found = HostClaude::real()
+            .check("sk-ant-oat01-millhouse-fake-token")
+            .await;
+        let Precheck::Refused(why) = found else {
+            panic!("not refused: {found:?}")
+        };
+        assert!(why.contains("401"), "{why}");
     }
 
     #[tokio::test]

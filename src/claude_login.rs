@@ -48,7 +48,8 @@ impl TokenHealth {
 }
 
 /// A pasted Claude token on its way to osh: shown as `Pasted(..)` in `Debug`, zeroed when
-/// dropped. Only `osh mcp provider update`'s stdin ever gets its text.
+/// dropped. Only the pre-check's pipe ([`crate::claude_precheck`]) and `osh mcp provider
+/// update`'s stdin ever get its text.
 #[derive(Deserialize)]
 #[serde(transparent)]
 pub struct Pasted(String);

@@ -6791,7 +6791,7 @@ impl<T: OshTransport> Runner<T> {
     /// the token is pre-checked on this computer ([`crate::claude_precheck`]): refused, or
     /// a check that could not tell, stores nothing (the token in use stays); `unchecked`
     /// (the owner's "store anyway" after a check that could not tell) skips it. The token
-    /// goes only to the pre-check's environment and `osh mcp provider update`'s stdin;
+    /// goes only to the pre-check's pipe and `osh mcp provider update`'s stdin;
     /// every error is redacted with it.
     pub async fn store_claude_token(
         &self,
