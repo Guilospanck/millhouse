@@ -2967,6 +2967,17 @@ async fn failure_keeps_the_box_with_the_reason_and_an_empty_field() {
 }
 
 #[tokio::test]
+async fn c_copies_the_link_and_never_types_into_the_field() {
+    let mut f = token_fix();
+    f.key(KeyCode::Char('t')).await;
+    let link = token_box(&f).link.clone();
+    f.key(KeyCode::Char('c')).await;
+    assert!(matches!(&f.ui.jobs[..], [Job::Copy { text }] if *text == link));
+    assert!(f.app.flash.as_ref().unwrap().0.starts_with("copied"));
+    assert!(token_box(&f).field.is_empty());
+}
+
+#[tokio::test]
 async fn o_opens_the_link_and_never_types_into_the_field() {
     let mut f = token_fix();
     f.key(KeyCode::Char('t')).await;
@@ -4686,7 +4697,7 @@ async fn a_opens_the_claude_token_box_anywhere_and_enter_stores_the_paste() {
         ClaudeTokenState::Done("bad: 401".into())
     );
     f.key(KeyCode::Char('c')).await;
-    assert!(matches!(f.ui.jobs.last(), Some(Job::CopySetupCommand)));
+    assert!(matches!(f.ui.jobs.last(), Some(Job::Copy { text }) if text == "claude setup-token"));
     f.key(KeyCode::Esc).await;
     assert!(f.ui.overlay.is_none());
     let _ = CHECKING;

@@ -404,8 +404,9 @@ pub enum Job {
     },
     /// `r` in the Claude token box: check the token again.
     CheckClaudeToken { provider: String },
-    /// `c` in the Claude token box: `claude setup-token` onto the clipboard.
-    CopySetupCommand,
+    /// `c` in a box: this text (a link or a command, never a secret) onto the clipboard.
+    /// The UI loop runs it inline: OSC 52 goes through the terminal writer between frames.
+    Copy { text: String },
     /// Remove a project on the server (after the typed confirmation).
     RemoveProject { project: String, code: String },
     /// Check a computer over ssh, then add it to `computers.toml` when the check passed
@@ -1244,7 +1245,6 @@ fn token_summary(r: &Value) -> String {
 /// own pages only.
 pub fn run_open_job(job: &Job) -> Msg {
     let result = match job {
-        Job::CopySetupCommand => copy_to_clipboard(crate::tui::claude_token_box::SETUP_COMMAND),
         Job::OpenLink { url } if url.starts_with("https://github.com/") => {
             std::process::Command::new("open")
                 .arg(url)
@@ -1267,28 +1267,6 @@ pub fn run_open_job(job: &Job) -> Msg {
     }
 }
 
-/// Put `text` on the Mac's clipboard (`pbcopy`); elsewhere it says so.
-fn copy_to_clipboard(text: &str) -> Result<String, String> {
-    use std::io::Write;
-    if !cfg!(target_os = "macos") {
-        return Err(format!("no clipboard here: run {text}"));
-    }
-    let mut child = std::process::Command::new("pbcopy")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| format!("could not copy: {e}"))?;
-    if let Some(mut i) = child.stdin.take() {
-        i.write_all(text.as_bytes())
-            .map_err(|e| format!("could not copy: {e}"))?;
-    }
-    let st = child.wait().map_err(|e| format!("could not copy: {e}"))?;
-    st.success()
-        .then(String::new)
-        .ok_or_else(|| "could not copy".to_string())
-}
-
 /// Run a [`Job::Shell`] (blocking: call it off the UI loop).
 pub fn run_tmux_job<T: Tmux>(tmux: &T, job: &Job) -> Msg {
     let result = match job {
@@ -1306,7 +1284,7 @@ pub fn run_tmux_job<T: Tmux>(tmux: &T, job: &Job) -> Msg {
         | Job::StoreToken { .. }
         | Job::StoreClaudeToken { .. }
         | Job::CheckClaudeToken { .. }
-        | Job::CopySetupCommand
+        | Job::Copy { .. }
         | Job::RemoveProject { .. }
         | Job::OpenLink { .. }
         | Job::EditPlaybook { .. }
@@ -1684,6 +1662,17 @@ pub fn auto_open_claude_token(app: &App, ui: &mut Ui) {
     }
     ui.claude_token_seen = true;
     ui.overlay = Some(Overlay::ClaudeToken(ClaudeTokenBox::open(app)));
+}
+
+/// Copy `text` (a link or a command): queue the job and flash the outcome, or say it is too
+/// long (over [`crate::tui::copy::MAX_COPY`]).
+pub fn copy_text(app: &mut App, ui: &mut Ui, text: &str, what: &str, now: Instant) {
+    if text.len() > crate::tui::copy::MAX_COPY {
+        app.set_flash("too long to copy", now);
+        return;
+    }
+    ui.jobs.push(Job::Copy { text: text.into() });
+    app.set_flash(format!("{} {what}", crate::tui::copy::done_word()), now);
 }
 
 /// Open a GitHub link on a Mac (off the UI loop), saying `opening`; elsewhere flash the

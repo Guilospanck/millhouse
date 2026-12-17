@@ -444,6 +444,8 @@ fn token_lines(b: &TokenBox, w: usize) -> Vec<Line<'static>> {
             v.push(Line::styled(l, theme::text()));
         }
     }
+    // the link itself, so it can be selected by hand (`c` copies all of it)
+    v.push(Line::styled(theme::ellipsize(&b.link, w), theme::faint()));
     v.push(Line::raw(""));
     let dots = b.field.dots(w.saturating_sub(9));
     v.push(Line::from(vec![
@@ -1462,6 +1464,26 @@ mod tests {
         for last in ["endword", "cancels"] {
             assert!(s.contains(last), "{last}: {s}");
         }
+    }
+
+    #[test]
+    fn the_token_box_shows_the_link_in_one_line_cut_with_a_mark() {
+        use crate::tui::token_box::{Masked, TokenState, TokenWhy};
+        let mk = |link: &str| TokenBox {
+            project: "proj".into(),
+            owner_repo: "acme/widgets".into(),
+            link: link.into(),
+            why: TokenWhy::Refused,
+            field: Masked::default(),
+            state: TokenState::Idle,
+        };
+        let s = screen(&Overlay::Token(mk("https://github.com/short")), 80, 30);
+        assert!(s.contains("https://github.com/short"), "{s}");
+        let long = format!("https://github.com/settings/{}", "x".repeat(200));
+        let s = screen(&Overlay::Token(mk(&long)), 80, 30);
+        assert!(s.contains("https://github.com/settings/xxx"), "{s}");
+        assert!(s.contains('…'), "{s}");
+        assert!(!s.contains(&long), "{s}");
     }
 
     #[test]

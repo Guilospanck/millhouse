@@ -7,6 +7,7 @@ import {
   ownerRepo,
   projectWhy,
   safeLink,
+  copyText,
   steps,
   summary,
   tokenForProject,
@@ -135,5 +136,22 @@ describe('the project case', () => {
     expect(tokenForTicket(t({}), [proj(undefined)])).toBeNull()
     expect(tokenForTicket(t({}), [proj(20, null)])).toBeNull()
     expect(tokenForTicket(t({ project: 'q' }), [proj(20)])).toBeNull()
+  })
+})
+
+describe('copyText', () => {
+  it('copies the text with the clipboard API', async () => {
+    const got: string[] = []
+    let selected = false
+    const ok = await copyText('https://github.com/x', { writeText: async (t) => void got.push(t) }, () => (selected = true))
+    expect(ok).toBe(true)
+    expect(got).toEqual(['https://github.com/x'])
+    expect(selected).toBe(false)
+  })
+  it('selects the text when the clipboard is missing or refuses', async () => {
+    let n = 0
+    expect(await copyText('t', undefined, () => n++)).toBe(false)
+    expect(await copyText('t', { writeText: () => Promise.reject(new Error('no')) }, () => n++)).toBe(false)
+    expect(n).toBe(2)
   })
 })

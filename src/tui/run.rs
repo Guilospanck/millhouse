@@ -728,14 +728,12 @@ fn spawn_job(api: Api, job: Job, tx: mpsc::Sender<Msg>) {
             | Job::StoreClaudeToken { .. }
             | Job::CheckClaudeToken { .. }
             | Job::RemoveProject { .. } => run_api_job(&api, &job).await,
-            Job::OpenLink { .. } | Job::CopySetupCommand => {
-                tokio::task::spawn_blocking(move || run_open_job(&job))
-                    .await
-                    .unwrap_or_else(|_| Msg::Done {
-                        kind: DoneKind::Tmux,
-                        result: Err("the open task failed".into()),
-                    })
-            }
+            Job::OpenLink { .. } => tokio::task::spawn_blocking(move || run_open_job(&job))
+                .await
+                .unwrap_or_else(|_| Msg::Done {
+                    kind: DoneKind::Tmux,
+                    result: Err("the open task failed".into()),
+                }),
             _ => tokio::task::spawn_blocking(move || run_tmux_job(&RealTmux, &job))
                 .await
                 .unwrap_or_else(|_| Msg::Done {
@@ -1208,6 +1206,15 @@ async fn event_loop(
                         })
                         .await;
                 });
+                continue;
+            }
+            if let Job::Copy { text } = &job {
+                // between two frames: this loop is the only writer of the terminal
+                let _ = crate::tui::copy::write_osc52(terminal.backend_mut(), text);
+                if crate::tui::copy::uses_pbcopy() {
+                    let text = text.clone();
+                    tokio::task::spawn_blocking(move || crate::tui::copy::pbcopy(&text));
+                }
                 continue;
             }
             if let Job::PanePaste { ticket } = job {

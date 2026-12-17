@@ -114,3 +114,22 @@ export function projectWhy(info: ProjectEntry['github_token']): string {
   if (d <= 7) return `the stored token expires in ${d} days`
   return `token stored ${30 - d} days ago, expires in ${d} days`
 }
+
+/**
+ * Copy `text` with the clipboard API; when that is missing or refused, `select` is called so
+ * the text can be copied by hand. True when it was copied.
+ */
+export async function copyText(
+  text: string,
+  clip: { writeText(t: string): Promise<void> } | undefined,
+  select: () => void,
+): Promise<boolean> {
+  try {
+    if (!clip) throw new Error('no clipboard')
+    await clip.writeText(text)
+    return true
+  } catch {
+    select()
+    return false
+  }
+}

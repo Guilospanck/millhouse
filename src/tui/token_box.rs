@@ -109,7 +109,19 @@ impl TokenBox {
 
     /// The key line: `enter stores` and `backspace clears` show once a token is pasted.
     pub fn hint(&self) -> String {
-        let mut h = String::from("o opens the page · paste only (typing is off)");
+        self.hint_for(crate::tui::copy::ssh_host())
+    }
+
+    /// [`hint`](Self::hint) for an ssh session on `ssh_host` (`None`: not over ssh).
+    pub fn hint_for(&self, ssh_host: Option<&str>) -> String {
+        let mut h = match ssh_host {
+            Some(host) => {
+                format!("c copies the link · o opens it on {host} · paste only (typing is off)")
+            }
+            None => {
+                String::from("c copies the link · o opens the page · paste only (typing is off)")
+            }
+        };
         if !self.field.is_empty() {
             h.push_str(" · backspace clears · enter stores");
         }
@@ -136,8 +148,19 @@ impl TokenBox {
 
     /// The steps, as the owner reads them (exact copy).
     pub fn steps(&self) -> [String; 4] {
+        self.steps_for(crate::tui::copy::ssh_host())
+    }
+
+    /// [`steps`](Self::steps) for an ssh session on `ssh_host` (`None`: not over ssh).
+    pub fn steps_for(&self, ssh_host: Option<&str>) -> [String; 4] {
+        let first = match ssh_host {
+            Some(host) => format!(
+                "1. c copies GitHub's page link, o opens it on {host} (filled in: 30 days, Contents, Pull requests and Workflows read and write)"
+            ),
+            None => "1. o opens GitHub's page, c copies its link (filled in: 30 days, Contents, Pull requests and Workflows read and write)".into(),
+        };
         [
-            "1. o: open GitHub's page (filled in: 30 days, Contents, Pull requests and Workflows read and write)".into(),
+            first,
             format!(
                 "2. under Repository access pick Only select repositories and choose {}",
                 self.owner_repo
@@ -207,6 +230,25 @@ mod tests {
             assert!(!b.paste(text));
             assert_eq!(b.field.take().expose(), "potato");
         }
+    }
+
+    #[test]
+    fn the_keys_and_step_one_name_c_and_o_and_the_far_computer_over_ssh() {
+        let a = app_with(gh(serde_json::json!({"link": "l", "days_left": 18})));
+        let b = TokenBox::for_project(&a, "p").unwrap();
+        assert!(
+            b.hint_for(None)
+                .starts_with("c copies the link · o opens the page")
+        );
+        assert_eq!(
+            b.hint_for(Some("devbox")),
+            "c copies the link · o opens it on devbox · paste only (typing is off) · esc cancels"
+        );
+        assert!(b.steps_for(None)[0].starts_with("1. o opens GitHub's page, c copies its link ("));
+        assert!(
+            b.steps_for(Some("devbox"))[0]
+                .starts_with("1. c copies GitHub's page link, o opens it on devbox (")
+        );
     }
 
     #[test]

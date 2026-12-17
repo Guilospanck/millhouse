@@ -1,6 +1,6 @@
 <script lang="ts">
   import { listProjects, storeGithubToken } from './api'
-  import { CHECKING, errorText, ownerRepo, projectWhy, safeLink, steps, summary, title, tokenToSend, why } from './token-box'
+  import { CHECKING, copyText, errorText, ownerRepo, projectWhy, safeLink, steps, summary, title, tokenToSend, why } from './token-box'
   import type { ProjectEntry } from './types'
 
   let { project, reason = null, forProject = false, ondone = () => {} }: {
@@ -17,6 +17,8 @@
   let busy = $state(false)
   let result = $state<string | null>(null)
   let failed = $state(false)
+  let linkEl = $state<HTMLElement | null>(null)
+  let copied = $state<string | null>(null)
 
   $effect(() => {
     const name = project
@@ -30,6 +32,19 @@
 
   const repo = $derived(ownerRepo(entry?.repo_url) ?? project)
   const link = $derived(safeLink(entry?.github_token?.link))
+
+  async function copyLink() {
+    if (!link) return
+    const ok = await copyText(link, navigator.clipboard, () => {
+      if (!linkEl) return
+      const r = document.createRange()
+      r.selectNodeContents(linkEl)
+      const sel = window.getSelection()
+      sel?.removeAllRanges()
+      sel?.addRange(r)
+    })
+    copied = ok ? 'link copied' : 'select the link and copy it'
+  }
 
   async function save() {
     if (busy) return
@@ -58,7 +73,12 @@
     {#each steps(repo) as s (s)}<li>{s}</li>{/each}
   </ol>
   {#if link}
-    <a class="btn" href={link} target="_blank" rel="noopener noreferrer">Open GitHub's token page</a>
+    <div class="links">
+      <a class="btn" href={link} target="_blank" rel="noopener noreferrer">Open GitHub's token page</a>
+      <button type="button" class="btn" onclick={copyLink}>Copy link</button>
+    </div>
+    <code class="faint link" bind:this={linkEl}>{link}</code>
+    {#if copied}<p role="status">{copied}</p>{/if}
   {/if}
   <!-- No <form>: a submitted password field invites a password manager to save the token. -->
   <div class="row">
@@ -100,8 +120,14 @@
     margin: 0;
     padding-left: 20px;
   }
-  .btn {
+  .links {
+    display: flex;
+    gap: 8px;
     align-self: flex-start;
+  }
+  .link {
+    overflow-wrap: anywhere;
+    user-select: all;
   }
   .row {
     display: flex;

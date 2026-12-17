@@ -417,6 +417,11 @@
       "web": "web/src/lib/token-box.ts"
     },
     {
+      "rule": "token box link copy (c copies the pre-filled GitHub page link, the link shows in the box; the terminal app copies with OSC 52, also over ssh, wrapped for tmux, up to 8 KiB, never a token; over ssh o says it opens the page on the far computer; the web page has a Copy link button next to the open link)",
+      "rust": "src/tui/copy.rs",
+      "web": "web/src/lib/token-box.ts"
+    },
+    {
       "rule": "card cursor",
       "rust": "src/tui/actions/select.rs",
       "web": "web/src/lib/board-nav.ts"

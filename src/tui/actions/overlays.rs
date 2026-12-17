@@ -1,6 +1,6 @@
 //! Keys while an overlay is open.
 
-use super::{Actor, ApiLike, Call, Job, Overlay, Ui, ask, open_link, select};
+use super::{Actor, ApiLike, Call, Job, Overlay, Ui, ask, copy_text, open_link, select};
 use crate::tui::claude_token_box::BoxOut;
 use crate::tui::computer_box::{CompOut, CompState, RemoveCompState, RemoveComputerBox};
 use crate::tui::contexts_box::{Out as ContextsOut, Phase as ContextsPhase};
@@ -154,6 +154,12 @@ impl<A: ApiLike> Actor<A> {
                     ui.overlay = Some(Overlay::Token(b));
                     return;
                 }
+                if k.code == KeyCode::Char('c') && k.modifiers.is_empty() {
+                    let link = b.link.clone();
+                    copy_text(app, ui, &link, "the link", now);
+                    ui.overlay = Some(Overlay::Token(b));
+                    return;
+                }
                 let out = b.field.key(k);
                 if b.field.take_refused() {
                     app.set_flash("that is too long for a token", now);
@@ -183,9 +189,11 @@ impl<A: ApiLike> Actor<A> {
                     BoxOut::Close => return,
                     BoxOut::Stay => {}
                     BoxOut::Copy => {
-                        ui.jobs.push(Job::CopySetupCommand);
-                        app.set_flash(
-                            format!("copied {}", crate::tui::claude_token_box::SETUP_COMMAND),
+                        copy_text(
+                            app,
+                            ui,
+                            crate::tui::claude_token_box::SETUP_COMMAND,
+                            crate::tui::claude_token_box::SETUP_COMMAND,
                             now,
                         );
                     }
