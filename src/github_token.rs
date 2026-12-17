@@ -247,13 +247,29 @@ impl TokenCheck for GithubCheck {
                 .await
                 // reqwest errors can carry the URL, never the header; the URL has no token.
                 .map_err(|e| format!("could not reach GitHub: {}", e.without_url()))?;
-            match r.status().as_u16() {
+            let status = r.status();
+            match status.as_u16() {
                 200 => Ok(()),
                 401 => Err("GitHub says the token is wrong or expired".into()),
                 404 => Err(format!(
                     "the token cannot see {owner}/{repo}: pick it under Repository access"
                 )),
-                _ => Err(r.status().to_string()),
+                // Any other answer (a 403 for an organization that has not approved the
+                // token, a rate limit): GitHub's own `message` says why.
+                _ => {
+                    let said = r
+                        .json::<serde_json::Value>()
+                        .await
+                        .ok()
+                        .and_then(|v| v["message"].as_str().map(str::to_string))
+                        .map(|m| m.split(token).collect::<Vec<_>>().join("…"))
+                        .map(|m| m.chars().take(200).collect::<String>())
+                        .filter(|m| !m.trim().is_empty());
+                    Err(match said {
+                        Some(m) => format!("GitHub refused the token ({status}): {m}"),
+                        None => format!("GitHub refused the token ({status})"),
+                    })
+                }
             }
         })
     }
@@ -524,6 +540,12 @@ mod tests {
     /// A one-shot stub of GitHub's API: answers `status` to every request and sends each
     /// request's text back through the channel.
     async fn stub(status: u16) -> (String, std::sync::mpsc::Receiver<String>) {
+        stub_with(status, "{}").await
+    }
+
+    /// [`stub`] answering with `body`.
+    async fn stub_with(status: u16, body: &str) -> (String, std::sync::mpsc::Receiver<String>) {
+        let body = body.to_string();
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", l.local_addr().unwrap());
@@ -540,7 +562,8 @@ mod tests {
             tx.send(String::from_utf8_lossy(&buf[..n]).into_owned())
                 .unwrap();
             let r = format!(
-                "HTTP/1.1 {status} X\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{{}}"
+                "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
             );
             c.write_all(r.as_bytes()).await.unwrap();
         });
@@ -559,7 +582,10 @@ mod tests {
                 404,
                 Err("the token cannot see o/r: pick it under Repository access".to_string()),
             ),
-            (403, Err("403 Forbidden".to_string())),
+            (
+                403,
+                Err("GitHub refused the token (403 Forbidden)".to_string()),
+            ),
         ] {
             let (base, rx) = stub(status).await;
             let got = GithubCheck { base }.check("o", "r", "tok-test").await;
@@ -574,6 +600,18 @@ mod tests {
             assert!(req.starts_with("get /repos/o/r "), "{req}");
             assert!(req.contains("authorization: bearer tok-test"), "{req}");
         }
+    }
+
+    #[tokio::test]
+    async fn github_check_says_githubs_own_reason_without_the_token() {
+        let body =
+            r#"{"message":"Resource protected by organization SAML enforcement (tok-test)"}"#;
+        let (base, _rx) = stub_with(403, body).await;
+        let got = GithubCheck { base }.check("o", "r", "tok-test").await;
+        assert_eq!(
+            got,
+            Err("GitHub refused the token (403 Forbidden): Resource protected by organization SAML enforcement (…)".to_string())
+        );
     }
 
     #[test]
