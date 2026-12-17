@@ -502,6 +502,12 @@
       "web": "web/src/lib/claude-token-box.ts"
     },
     {
+      "rule": "guided setup Claude token step pre-check (same as the box: refused by Claude: the reason · nothing stored; paste another token; could not check: nothing stored, y stores it anyway, enter pastes another; works: stored)",
+      "rust": "src/tui/setup/model.rs",
+      "web": "n/a",
+      "why": "the guided setup (millhouse setup) runs only in the terminal: it installs and starts the server the web page needs to load"
+    },
+    {
       "rule": "image box (y build when no sandbox exists, y build and move when it exists, d delete and recreate, n run without it, a refused answer says why, j/k scroll, esc closes; b in the toolchains box opens it; it opens by itself once for a shown ticket waiting for an image)",
       "rust": "src/tui/image_box.rs",
       "web": "web/src/lib/image-box.ts"

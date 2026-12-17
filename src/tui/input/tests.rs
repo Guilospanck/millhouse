@@ -738,6 +738,12 @@ fn parity_list_names_every_action() {
     for r in list["rules"].as_array().expect("rules array") {
         for f in ["rust", "web"] {
             let p = r[f].as_str().expect("rule path");
+            // a rule only the terminal app has says why the web has none
+            if f == "web" && p == "n/a" {
+                let why = r["why"].as_str().unwrap_or("");
+                assert!(!why.is_empty(), "{}: web n/a needs a why", r["rule"]);
+                continue;
+            }
             assert!(root.join(p).exists(), "{p} does not exist");
         }
     }
