@@ -169,28 +169,40 @@ pub fn sent_lines(v: &Value) -> Vec<String> {
 
 /// The warning under a project whose toolchain needs an image, and what to do about it.
 pub const NEEDS_IMAGE: &str = "⚠ needs an image";
-pub const NEEDS_IMAGE_HINT: &str = " · T then b builds it";
+/// The hint on a row of its own under the warning: each part, and whether it is a key (bold
+/// bright; the rest is normal text). Never cut in the middle of a key.
+pub const NEEDS_IMAGE_HINT: &[(&str, bool)] = &[
+    ("T", true),
+    (" then ", false),
+    ("b", true),
+    (" builds it", false),
+];
+
+/// The hint's text, `T then b builds it`.
+pub fn needs_image_hint() -> String {
+    NEEDS_IMAGE_HINT.iter().map(|(t, _)| *t).collect()
+}
 
 /// The line under a project in the left part about its image, from its list entry:
 /// `(warn, text)`. While the image is made, the step; when it stopped, why; else, when a
-/// toolchain needs an image (or `waits`: a ticket of it waits for one), `⚠ needs an
-/// image · T then b builds it`.
-pub fn project_line(entry: &Value, waits: bool) -> Option<(bool, String)> {
+/// toolchain needs an image (or `waits`: a ticket of it waits for one), `⚠ needs an image`
+/// and, true, the hint ([`NEEDS_IMAGE_HINT`]) that goes on a row under it.
+pub fn project_line(entry: &Value, waits: bool) -> Option<(bool, String, bool)> {
     if let Some(w) = entry.get("image_work").filter(|w| !w.is_null()) {
         let line = work_line(w)?;
         // one row: a runtime hint is short here, the whole of it shows in the image box
         let line = crate::tui::rich::one_line(&line);
         if w.get("running").and_then(Value::as_bool) == Some(true) {
-            return Some((false, format!("🧰 {line}")));
+            return Some((false, format!("🧰 {line}"), false));
         }
         if w.get("error").is_some_and(|e| !e.is_null()) {
-            return Some((true, format!("⚠ image {line}")));
+            return Some((true, format!("⚠ image {line}"), false));
         }
     }
     let needs = entry["toolchains"]
         .as_array()
         .is_some_and(|a| a.iter().any(|t| t["state"].as_str() == Some("needs_image")));
-    (needs || waits).then(|| (true, format!("{NEEDS_IMAGE}{NEEDS_IMAGE_HINT}")))
+    (needs || waits).then(|| (true, NEEDS_IMAGE.to_string(), true))
 }
 
 /// Whether `t` waits for a new image.
@@ -719,23 +731,27 @@ mod tests {
         let needs = json!({"toolchains": [{"id": "rust", "state": "needs_image"}]});
         assert_eq!(
             project_line(&needs, false),
-            Some((true, "⚠ needs an image · T then b builds it".into()))
+            Some((true, "⚠ needs an image".into(), true))
         );
         assert_eq!(project_line(&json!({"toolchains": []}), false), None);
         assert_eq!(
             project_line(&json!({}), true),
-            Some((true, "⚠ needs an image · T then b builds it".into()))
+            Some((true, "⚠ needs an image".into(), true))
         );
         let mut v = needs.clone();
         v["image_work"] = json!({"step": "delete", "running": true, "image": "i"});
         assert_eq!(
             project_line(&v, false),
-            Some((false, "🧰 deleting the sandbox…".into()))
+            Some((false, "🧰 deleting the sandbox…".into(), false))
         );
         v["image_work"] = json!({"step": "build", "running": false, "image": "i", "error": "e"});
         assert_eq!(
             project_line(&v, false),
-            Some((true, "⚠ image stopped while building the image i: e".into()))
+            Some((
+                true,
+                "⚠ image stopped while building the image i: e".into(),
+                false
+            ))
         );
         // A finished image: the toolchains say the rest.
         let done = json!({"toolchains": [], "image_work": {"step": "done", "running": false, "image": "i"}});

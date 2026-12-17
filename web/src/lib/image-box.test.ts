@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { armedLines, autoOpenTarget, imageBox, imageKey, imageLines, imageHint, imageTyped, projectLine, sentLines, waitsForImage, workLine } from './image-box'
+import { NEEDS_IMAGE_HINT, needsImageHint, armedLines, autoOpenTarget, imageBox, imageKey, imageLines, imageHint, imageTyped, projectLine, sentLines, waitsForImage, workLine } from './image-box'
 import type { ImagePreview, Ticket } from './types'
 
 // The cases of src/tui/image_box.rs tests.
@@ -183,15 +183,18 @@ describe('image box', () => {
 
   it('the project line says what the image is doing', () => {
     const needs = { toolchains: [{ id: 'rust', source: 'owner', state: 'needs_image' }] } as never
-    expect(projectLine(needs, false)).toEqual({ warn: true, text: '⚠ needs an image · T then b builds it' })
+    expect(projectLine(needs, false)).toEqual({ warn: true, text: '⚠ needs an image', hint: true })
     expect(projectLine({ toolchains: [] } as never, false)).toBeNull()
-    expect(projectLine({} as never, true)).toEqual({ warn: true, text: '⚠ needs an image · T then b builds it' })
+    expect(projectLine({} as never, true)).toEqual({ warn: true, text: '⚠ needs an image', hint: true })
     const running = { ...(needs as object), image_work: { step: 'delete', running: true, image: 'i' } } as never
-    expect(projectLine(running, false)).toEqual({ warn: false, text: '🧰 deleting the sandbox…' })
+    expect(projectLine(running, false)).toEqual({ warn: false, text: '🧰 deleting the sandbox…', hint: false })
     const failed = { ...(needs as object), image_work: { step: 'build', running: false, image: 'i', error: 'e' } } as never
-    expect(projectLine(failed, false)).toEqual({ warn: true, text: '⚠ image stopped while building the image i: e' })
+    expect(projectLine(failed, false)).toEqual({ warn: true, text: '⚠ image stopped while building the image i: e', hint: false })
     const done = { toolchains: [], image_work: { step: 'done', running: false, image: 'i' } } as never
     expect(projectLine(done, false)).toBeNull()
+    // the hint is its own row: normal text, the keys apart
+    expect(needsImageHint()).toBe('T then b builds it')
+    expect(NEEDS_IMAGE_HINT.filter((p) => p.key).map((p) => p.text)).toEqual(['T', 'b'])
   })
 
   it('sent lines tell what happens now', () => {

@@ -141,20 +141,33 @@ export function sentLines(v: ImageConfirmed): string[] {
 /** Whether `t` waits for a new image. */
 export const waitsForImage = (t: Ticket): boolean => t.status === 'blocked' && t.blocked_kind === IMAGE_KIND
 
+/** The hint on a row of its own under `⚠ needs an image`: each part, and whether it is a key (bold
+ * bright; the rest is normal text). */
+export const NEEDS_IMAGE_HINT: { text: string; key: boolean }[] = [
+  { text: 'T', key: true },
+  { text: ' then ', key: false },
+  { text: 'b', key: true },
+  { text: ' builds it', key: false },
+]
+
+/** The hint's text, `T then b builds it`. */
+export const needsImageHint = (): string => NEEDS_IMAGE_HINT.map((p) => p.text).join('')
+
 /** The line under a project about its image: while it is made, the step; when it stopped, why;
- * else, when a toolchain needs an image (or `waits`: a ticket of it waits for one), `⚠ needs an image · T then b builds it`. */
-export function projectLine(p: ProjectEntry, waits: boolean): { warn: boolean; text: string } | null {
+ * else, when a toolchain needs an image (or `waits`: a ticket of it waits for one), `⚠ needs an image`
+ * and `hint`: the hint (`NEEDS_IMAGE_HINT`) goes on a row under it. */
+export function projectLine(p: ProjectEntry, waits: boolean): { warn: boolean; text: string; hint: boolean } | null {
   const w = p.image_work
   if (w) {
     const line = workLine(w)
     if (line === null) return null
     // one row: a runtime hint is short here, the whole of it shows in the image box
     const short = oneLine(line)
-    if (w.running) return { warn: false, text: `🧰 ${short}` }
-    if (typeof w.error === 'string') return { warn: true, text: `⚠ image ${short}` }
+    if (w.running) return { warn: false, text: `🧰 ${short}`, hint: false }
+    if (typeof w.error === 'string') return { warn: true, text: `⚠ image ${short}`, hint: false }
   }
   const needs = (p.toolchains ?? []).some((t) => t.state === 'needs_image')
-  return needs || waits ? { warn: true, text: '⚠ needs an image · T then b builds it' } : null
+  return needs || waits ? { warn: true, text: '⚠ needs an image', hint: true } : null
 }
 
 /** The box for a preview; null when it lacks the project, the code or the Dockerfile. */

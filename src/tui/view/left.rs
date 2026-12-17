@@ -23,7 +23,7 @@ pub fn draw(f: &mut Frame, hits: &mut HitMap, app: &App, area: Rect, focused: bo
     let want = usage::height(app, inner.width);
     let ub = want.min(inner.height.saturating_sub(inner.height / 3));
     let tree = Rect::new(inner.x, inner.y, inner.width, inner.height - ub);
-    paint_rows(f, hits, tree, tree_rows(app), 0);
+    paint_rows(f, hits, tree, tree_rows(app, tree.width as usize), 0);
     usage::draw(
         f,
         app,
@@ -41,21 +41,21 @@ pub fn project_names(app: &App) -> Vec<String> {
 
 /// The groups of the projects part: one per computer of the overview, in its order. Before
 /// the first overview arrives, one `this Mac` group says it is connecting.
-pub(super) fn tree_rows(app: &App) -> Vec<Row> {
+pub(super) fn tree_rows(app: &App, w: usize) -> Vec<Row> {
     let now = OffsetDateTime::now_utc();
     if app.overview.is_empty() {
-        return group_rows(app, &Summary::idle(this_computer()), now);
+        return group_rows(app, &Summary::idle(this_computer()), now, w);
     }
     app.overview
         .iter()
-        .flat_map(|s| group_rows(app, s, now))
+        .flat_map(|s| group_rows(app, s, now, w))
         .collect()
 }
 
 /// A computer's header and what it holds. The board's computer, once loaded and not off,
 /// shows the board's projects, hints, tokens, agents and sub-agents; any other computer
 /// shows what the overview says of it; an off one only its header.
-pub(super) fn group_rows(app: &App, s: &Summary, now: OffsetDateTime) -> Vec<Row> {
+pub(super) fn group_rows(app: &App, s: &Summary, now: OffsetDateTime, w: usize) -> Vec<Row> {
     let off = matches!(s.state, LinkState::Off | LinkState::NotRunning);
     let dot = match s.state {
         LinkState::Local | LinkState::Connected => theme::DONE,
@@ -81,7 +81,7 @@ pub(super) fn group_rows(app: &App, s: &Summary, now: OffsetDateTime) -> Vec<Row
         return rows;
     }
     if s.name == app.computer && !app.off && !app.projects.is_empty() {
-        board_rows(app, &s.name, &mut rows);
+        board_rows(app, &s.name, &mut rows, w);
     } else {
         summary_rows(app, s, &mut rows);
     }
@@ -168,8 +168,55 @@ fn marks(spans: &mut Vec<Span<'static>>, asks: usize, work: usize, blocked: usiz
     }
 }
 
+/// The hint under `⚠ needs an image`, in normal text with its keys bold bright, indented
+/// under the warning's text (past the `⚠ `). A row too narrow for it wraps between words;
+/// a key is never cut.
+fn hint_rows(w: usize) -> Vec<Row> {
+    let indent = 6;
+    let room = w.saturating_sub(indent).max(1);
+    let mut words: Vec<(String, bool)> = vec![];
+    for (text, key) in crate::tui::image_box::NEEDS_IMAGE_HINT {
+        for word in text.split_whitespace() {
+            words.push((word.to_string(), *key));
+        }
+    }
+    let mut lines: Vec<Vec<(String, bool)>> = vec![vec![]];
+    let mut used = 0;
+    for (word, key) in words {
+        let n = word.chars().count();
+        let cur = lines.last_mut().expect("one line");
+        if !cur.is_empty() && used + 1 + n > room {
+            lines.push(vec![(word, key)]);
+            used = n;
+        } else {
+            used += n + usize::from(!cur.is_empty());
+            cur.push((word, key));
+        }
+    }
+    lines
+        .into_iter()
+        .map(|l| {
+            let mut spans = vec![Span::raw(" ".repeat(indent))];
+            for (i, (word, key)) in l.into_iter().enumerate() {
+                if i > 0 {
+                    spans.push(Span::styled(" ", theme::text()));
+                }
+                spans.push(Span::styled(
+                    word,
+                    if key {
+                        theme::bold(theme::BRIGHT)
+                    } else {
+                        theme::text()
+                    },
+                ));
+            }
+            Row::new(Line::from(spans))
+        })
+        .collect()
+}
+
 /// The rows of the board's computer, from the board itself.
-fn board_rows(app: &App, computer: &str, rows: &mut Vec<Row>) {
+fn board_rows(app: &App, computer: &str, rows: &mut Vec<Row>, w: usize) {
     let names = project_names(app);
     for name in names {
         let lanes = app.all_lanes(&name);
@@ -222,7 +269,7 @@ fn board_rows(app: &App, computer: &str, rows: &mut Vec<Row>) {
             .iter()
             .chain(lanes[1].iter())
             .any(|t| crate::tui::image_box::waits_for_image(t));
-        if let Some((warn, text)) = app
+        if let Some((warn, text, hint)) = app
             .projects
             .iter()
             .find(|p| p.get("name").and_then(Value::as_str) == Some(name.as_str()))
@@ -233,19 +280,13 @@ fn board_rows(app: &App, computer: &str, rows: &mut Vec<Row>) {
             } else {
                 theme::faint()
             };
-            let mut spans = vec![Span::raw("    ")];
-            // the hint is its own faint span, so a narrow column cuts it first
-            match text.strip_suffix(crate::tui::image_box::NEEDS_IMAGE_HINT) {
-                Some(warning) => {
-                    spans.push(Span::styled(warning.to_string(), style));
-                    spans.push(Span::styled(
-                        crate::tui::image_box::NEEDS_IMAGE_HINT,
-                        theme::faint(),
-                    ));
-                }
-                None => spans.push(Span::styled(text, style)),
+            rows.push(Row::new(Line::from(vec![
+                Span::raw("    "),
+                Span::styled(text, style),
+            ])));
+            if hint {
+                rows.extend(hint_rows(w));
             }
-            rows.push(Row::new(Line::from(spans)));
         }
         if let Some(d) = app
             .projects

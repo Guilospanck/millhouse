@@ -523,7 +523,7 @@
       "web": "web/src/lib/image-box.ts"
     },
     {
-      "rule": "project line under a project: 🧰 and the image work's step while it runs, ⚠ image and why when it stopped, else ⚠ needs an image · T then b builds it (the hint is faint and cut first in a narrow column)",
+      "rule": "project line under a project: 🧰 and the image work's step while it runs, ⚠ image and why when it stopped, else ⚠ needs an image, with the hint T then b builds it on its own row under it, indented under the warning's text, in normal colour with the keys bold bright (a narrow column wraps it between words, never cutting a key)",
       "rust": "src/tui/image_box.rs",
       "web": "web/src/lib/image-box.ts"
     },

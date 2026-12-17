@@ -70,7 +70,7 @@ export interface ProjectRow {
   /** `⚠ token expires in N days` when 7 days or fewer are left. */
   warn: string | null
   /** `⚠ needs an image`, or what the image work of the project's sandbox is doing (`project_line`). */
-  image: { warn: boolean; text: string } | null
+  image: { warn: boolean; text: string; hint: boolean } | null
   agents: AgentLine[]
   problem?: string
 }

@@ -1223,30 +1223,92 @@ fn board_marks_tickets_and_projects_that_need_an_image() {
     assert!(!text.contains("⚠ needs an image"), "{text}");
 }
 
+/// The left column's rows as text, at `w` columns, for a project that needs an image.
+fn needs_image_rows(w: usize) -> Vec<(String, Vec<(String, bool)>)> {
+    let mut a = app(vec![]);
+    a.set_projects(vec![json!({"name": "proj",
+        "toolchains": [{"id": "rust", "source": "owner", "state": "needs_image"}]})]);
+    let rows = super::left::tree_rows(&a, w);
+    let at = rows
+        .iter()
+        .position(|r| r.line.to_string().contains("needs an image"))
+        .unwrap();
+    rows[at..]
+        .iter()
+        .map(|r| {
+            (
+                r.line.to_string(),
+                r.line
+                    .spans
+                    .iter()
+                    .map(|s| {
+                        (
+                            s.content.to_string(),
+                            s.style
+                                .add_modifier
+                                .contains(ratatui::style::Modifier::BOLD),
+                        )
+                    })
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
 #[test]
-fn the_needs_an_image_hint_says_what_to_press_and_is_cut_before_the_warning() {
+fn the_needs_an_image_hint_is_its_own_row_under_the_warning_text() {
+    let rows = needs_image_rows(100);
+    assert_eq!(rows[0].0, "    ⚠ needs an image");
+    // indented under the text after `⚠ `, normal colour, the keys bold
+    assert_eq!(rows[1].0, "      T then b builds it");
+    let spans = &rows[1].1;
+    for (t, bold) in spans {
+        match t.as_str() {
+            "T" | "b" => assert!(*bold, "{t}"),
+            _ => assert!(!*bold, "{t:?}"),
+        }
+    }
     let mut a = app(vec![]);
     a.set_projects(vec![json!({"name": "proj",
         "toolchains": [{"id": "rust", "source": "owner", "state": "needs_image"}]})]);
     let (b, _) = render(&a, &Layout::default(), 240, 30);
-    assert!(
-        body(&b).contains("⚠ needs an image · T then"),
-        "{}",
-        body(&b)
-    );
-    let rows = super::left::tree_rows(&a);
-    let line = rows
+    let t = body(&b);
+    assert!(t.contains("⚠ needs an image"), "{t}");
+    assert!(t.contains("T then b builds it"), "{t}");
+    // not faint: the hint's words are the normal text colour
+    let hint = super::left::tree_rows(&a, 100)
         .into_iter()
-        .map(|r| r.line)
-        .find(|l| l.to_string().contains("needs an image"))
+        .find(|r| r.line.to_string().contains("then"))
         .unwrap();
     assert!(
-        line.to_string()
-            .contains("⚠ needs an image · T then b builds it")
+        hint.line
+            .spans
+            .iter()
+            .skip(1)
+            .all(|s| s.style.fg == Some(theme::paint(theme::TEXT))
+                || s.style.fg == Some(theme::paint(theme::BRIGHT))),
+        "{:?}",
+        hint.line
     );
-    let cut = crate::tui::theme::fit_line(line, 24).to_string();
-    assert!(cut.contains("⚠ needs an image"), "{cut}");
-    assert!(!cut.contains("builds"), "{cut}");
+}
+
+#[test]
+fn a_narrow_left_column_wraps_the_hint_and_never_cuts_a_key() {
+    for w in [30, 40] {
+        let rows = needs_image_rows(w);
+        assert_eq!(rows.len(), 2, "{w}: {rows:?}");
+        assert!(rows[1].0.chars().count() <= w, "{w}: {rows:?}");
+        assert!(rows[1].0.contains("T then b builds it"), "{w}: {rows:?}");
+    }
+    // 20 columns: the hint wraps between words, every row keeps its keys whole
+    let rows = needs_image_rows(20);
+    let text: Vec<&str> = rows[1..].iter().map(|r| r.0.trim()).collect();
+    assert!(rows.len() > 2, "{rows:?}");
+    assert_eq!(text.join(" "), "T then b builds it", "{rows:?}");
+    assert!(
+        rows[1..].iter().all(|r| r.0.chars().count() <= 20),
+        "{rows:?}"
+    );
 }
 
 #[test]
@@ -3457,7 +3519,7 @@ fn group_app() -> App {
 }
 
 fn left_texts(a: &App) -> Vec<String> {
-    super::left::tree_rows(a)
+    super::left::tree_rows(a, 100)
         .iter()
         .map(|r| {
             r.line
@@ -3485,7 +3547,7 @@ fn the_left_part_draws_a_group_per_computer() {
             "● box  ssh needs a key",
         ]
     );
-    let rows = super::left::tree_rows(&a);
+    let rows = super::left::tree_rows(&a, 100);
     assert_eq!(rows[2].hit, Some(Hit::Computer("mini".into())));
     assert_eq!(rows[3].hit, Some(Hit::Project("mini".into(), "api".into())));
     assert_eq!(
@@ -3543,7 +3605,7 @@ fn the_board_computer_keeps_its_sub_agents() {
     assert!(t.iter().any(|l| l.contains("proj")), "{t:?}");
     assert!(t.iter().any(|l| l.contains("T-1  main")), "{t:?}");
     assert!(t.iter().any(|l| l.contains("explore the parser")), "{t:?}");
-    assert!(super::left::tree_rows(&a).iter().any(|r| r.hit
+    assert!(super::left::tree_rows(&a, 100).iter().any(|r| r.hit
         == Some(Hit::Project(
             crate::computers::this_computer().into(),
             "proj".into()
