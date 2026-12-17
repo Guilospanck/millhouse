@@ -5,7 +5,7 @@ use super::super::layout::Part;
 use super::super::state::App;
 use super::super::theme;
 use super::{Hit, HitMap, Row, frame, paint_rows, ticket_agent_glyph, title, usage};
-use crate::computers::overview::{LinkState, Summary, header_note};
+use crate::computers::overview::{LinkState, Summary, header_note, project_needs};
 use crate::computers::this_computer;
 use crate::ticket::Status;
 use ratatui::Frame;
@@ -83,13 +83,13 @@ pub(super) fn group_rows(app: &App, s: &Summary, now: OffsetDateTime, w: usize) 
     if s.name == app.computer && !app.off && !app.projects.is_empty() {
         board_rows(app, &s.name, &mut rows, w);
     } else {
-        summary_rows(app, s, &mut rows);
+        summary_rows(app, s, &mut rows, w);
     }
     rows
 }
 
 /// The rows of a computer known by the overview only.
-fn summary_rows(app: &App, s: &Summary, rows: &mut Vec<Row>) {
+fn summary_rows(app: &App, s: &Summary, rows: &mut Vec<Row>, w: usize) {
     if s.projects.is_empty() && matches!(s.state, LinkState::Local | LinkState::Connected) {
         rows.push(Row::new(Line::styled("  no projects", theme::faint())));
     }
@@ -108,6 +108,20 @@ fn summary_rows(app: &App, s: &Summary, rows: &mut Vec<Row>) {
                 .hit(Hit::Project(s.name.clone(), p.name.clone()))
                 .selected(sel),
         );
+        if p.token_missing {
+            rows.push(status_row(TOKEN_NEEDED.to_string(), theme::faint(), w));
+        }
+        if let Some(line) = &p.image {
+            let style = if line.warn {
+                theme::fg(theme::NEEDS_YOU)
+            } else {
+                theme::faint()
+            };
+            rows.push(status_row(line.text.clone(), style, w));
+        }
+        if let Some(text) = &p.token_warn {
+            rows.push(status_row(text.clone(), theme::fg(theme::NEEDS_YOU), w));
+        }
         for a in s.agents.iter().filter(|a| {
             a.project == p.name && matches!(a.status, Status::Working | Status::NeedsYou)
         }) {
@@ -215,6 +229,15 @@ fn hint_rows(w: usize) -> Vec<Row> {
         .collect()
 }
 
+/// The status under a project that has no token stored, for the projects not selected.
+const TOKEN_NEEDED: &str = "GitHub token needed";
+
+/// A status row under a project: indented, ellipsized to the column.
+fn status_row(text: String, style: Style, w: usize) -> Row {
+    let line = Line::from(vec![Span::raw("    "), Span::styled(text, style)]);
+    Row::new(theme::fit_line(line, w))
+}
+
 /// The rows of the board's computer, from the board itself.
 fn board_rows(app: &App, computer: &str, rows: &mut Vec<Row>, w: usize) {
     let names = project_names(app);
@@ -256,50 +279,41 @@ fn board_rows(app: &App, computer: &str, rows: &mut Vec<Row>, w: usize) {
                 .selected(sel),
         );
 
-        if sel
-            && app.ticket.is_none()
-            && let Some(h) = crate::tui::token_box::project_hint(app, &name)
-        {
-            rows.push(Row::new(Line::from(vec![
-                Span::raw("    "),
-                Span::styled(h, theme::faint()),
-            ])));
-        }
+        let entry = app
+            .projects
+            .iter()
+            .find(|p| p.get("name").and_then(Value::as_str) == Some(name.as_str()));
         let waits = lanes[0]
             .iter()
             .chain(lanes[1].iter())
             .any(|t| crate::tui::image_box::waits_for_image(t));
-        if let Some((warn, text, hint)) = app
-            .projects
-            .iter()
-            .find(|p| p.get("name").and_then(Value::as_str) == Some(name.as_str()))
-            .and_then(|p| crate::tui::image_box::project_line(p, waits))
-        {
-            let style = if warn {
+        let (image, token_missing, token_warn) = entry
+            .map(|p| project_needs(p, waits))
+            .unwrap_or((None, false, None));
+        // The key hints act on the selected project: only it shows them; the others show the
+        // status itself.
+        let hint = (sel && app.ticket.is_none())
+            .then(|| crate::tui::token_box::project_hint(app, &name))
+            .flatten();
+        if let Some(h) = hint {
+            rows.push(status_row(h.to_string(), theme::faint(), w));
+        } else if token_missing {
+            rows.push(status_row(TOKEN_NEEDED.to_string(), theme::faint(), w));
+        }
+        if let Some(line) = image {
+            let style = if line.warn {
                 theme::fg(theme::NEEDS_YOU)
             } else {
                 theme::faint()
             };
-            rows.push(Row::new(Line::from(vec![
-                Span::raw("    "),
-                Span::styled(text, style),
-            ])));
-            if hint {
+            let hinted = line.text == crate::tui::image_box::NEEDS_IMAGE;
+            rows.push(status_row(line.text, style, w));
+            if sel && hinted {
                 rows.extend(hint_rows(w));
             }
         }
-        if let Some(d) = app
-            .projects
-            .iter()
-            .find(|p| p.get("name").and_then(Value::as_str) == Some(name.as_str()))
-            .and_then(|p| p.get("github_token")?.get("days_left")?.as_i64())
-            .filter(|d| *d <= 7)
-        {
-            let text = format!("⚠ token {}", super::super::toasts::expiry_phrase(d));
-            rows.push(Row::new(Line::from(vec![
-                Span::raw("    "),
-                Span::styled(text, theme::fg(theme::NEEDS_YOU)),
-            ])));
+        if let Some(text) = token_warn {
+            rows.push(status_row(text, theme::fg(theme::NEEDS_YOU), w));
         }
 
         for t in lanes[0].iter().chain(lanes[1].iter()) {

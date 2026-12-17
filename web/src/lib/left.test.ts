@@ -43,6 +43,34 @@ describe('the left part, as the terminal app draws it', () => {
     expect(list).toContain('r.image')
   })
 
+  it('shows every project its status; only the selected one its key hints', () => {
+    const rust = [{ id: 'rust', source: 'owner', state: 'needs_image' }] as never
+    const gh = (n: string) =>
+      proj(n, { toolchains: rust, repo_url: 'https://github.com/o/r', github_token: { link: 'l', days_left: null } } as never)
+    const rows = (project: string) => leftRows([gh('a'), gh('b')], [], null, { project, ticket: null })
+    for (const [pick, other] of [['a', 1], ['b', 0]] as const) {
+      const r = rows(pick)
+      expect(r.map((x) => x.image?.text)).toEqual(['⚠ needs an image', '⚠ needs an image'])
+      expect(r.map((x) => x.imageHint)).toEqual(other === 1 ? [true, false] : [false, true])
+      expect(r.map((x) => x.hint !== null)).toEqual(other === 1 ? [true, false] : [false, true])
+      expect(r.map((x) => x.tokenNeeded)).toEqual(other === 1 ? [false, true] : [true, false])
+    }
+    expect(list).toContain('GitHub token needed')
+    expect(list).toContain('r.imageHint')
+  })
+
+  it('another computer shows its projects the same statuses, without hints', () => {
+    const other = {
+      name: 'far',
+      state: 'connected',
+      projects: [{ name: 'p', needs_you: 0, working: 0, blocked: 0, token_missing: true, image: { warn: true, text: '⚠ needs an image' }, token_warn: '⚠ token expired' }],
+      agents: [],
+    } as unknown as Summary
+    const board = { computer: HERE, projects: [], tickets: [], runner: null, loaded: false, off: false } as BoardData
+    const [g] = groupRows([other], board, { computer: HERE, project: null, ticket: null })
+    expect(g.rows[0]).toMatchObject({ tokenNeeded: true, image: { text: '⚠ needs an image' }, imageHint: false, warn: '⚠ token expired' })
+  })
+
   it('marks a project whose ticket waits on the GitHub token, and one being removed', () => {
     const tickets = [t('a/1', 'a', 'blocked', { blocked_kind: 'github_token' })]
     const [a, b] = leftRows([proj('a'), proj('b', { removing: { step: 'files', started_at: '' } as never })], tickets, null, none)

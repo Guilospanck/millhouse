@@ -478,6 +478,12 @@ export interface ProjectSummary {
   blocked: number
   token_blocked?: boolean
   removing?: boolean
+  /** Its image line (`⚠ needs an image`, the image work). */
+  image?: { warn: boolean; text: string }
+  /** No GitHub token is stored for its repository. */
+  token_missing?: boolean
+  /** `⚠ token expires in N days`, when 7 days or fewer are left. */
+  token_warn?: string
 }
 
 /** One ticket an agent works on, waits on the owner for, or keeps a session of. */

@@ -347,6 +347,7 @@ mod tests {
                 blocked: 0,
                 token_blocked: false,
                 removing: false,
+                ..Default::default()
             }];
             s
         };

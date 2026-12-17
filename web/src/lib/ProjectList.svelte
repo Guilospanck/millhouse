@@ -191,9 +191,9 @@
           </div>
           {/if}
         </div>
-        {#if r.hint}<div class="sub faint">{r.hint}</div>{/if}
+        {#if r.hint}<div class="sub faint">{r.hint}</div>{:else if r.tokenNeeded}<div class="sub faint">GitHub token needed</div>{/if}
         {#if r.image}<div class="sub" title={r.image.text} class:warn={r.image.warn} class:faint={!r.image.warn}>{r.image.text}</div>
-          {#if r.image.hint}<div class="sub hint">{#each NEEDS_IMAGE_HINT as p, i (i)}{#if p.key}<b>{p.text}</b>{:else}{p.text}{/if}{/each}</div>{/if}{/if}
+          {#if r.imageHint}<div class="sub hint">{#each NEEDS_IMAGE_HINT as p, i (i)}{#if p.key}<b>{p.text}</b>{:else}{p.text}{/if}{/each}</div>{/if}{/if}
         {#if r.warn}<div class="sub warn">{r.warn}</div>{/if}
         {#each r.agents as a (a.ticket)}
           {@const sel = here && ticket === a.ticket}

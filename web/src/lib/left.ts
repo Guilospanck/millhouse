@@ -69,8 +69,12 @@ export interface ProjectRow {
   hint: string | null
   /** `⚠ token expires in N days` when 7 days or fewer are left. */
   warn: string | null
+  /** `GitHub token needed`: no token is stored, and the row is not showing the `t:` hint. */
+  tokenNeeded: boolean
   /** `⚠ needs an image`, or what the image work of the project's sandbox is doing (`project_line`). */
   image: { warn: boolean; text: string; hint: boolean } | null
+  /** The image's key hint (`T then b builds it`): the selected project only. */
+  imageHint: boolean
   agents: AgentLine[]
   problem?: string
 }
@@ -97,14 +101,19 @@ export function leftRows(
       ...g.working.map((t) => ({ ticket: t.id, asking: false, runs: !!runner?.tickets?.some((e) => e.id === t.id) })),
     ]
     const d = p.github_token?.days_left
+    const selected = sel.project === p.name
+    const hint = selected && sel.ticket === null ? projectHint(p) : null
+    const image = projectLine(p, mine.some(waitsForImage))
     return {
       name: p.name,
       marks: projectMarks(p.counts),
       removing: !!p.removing,
       token: mine.some((t) => t.status === 'blocked' && t.blocked_kind === 'github_token'),
-      hint: sel.project === p.name && sel.ticket === null ? projectHint(p) : null,
+      hint,
+      tokenNeeded: hint === null && tokenForProject(p) && (d === null || d === undefined),
       warn: d !== null && d !== undefined && d <= 7 ? `⚠ token ${expiryPhrase(d)}` : null,
-      image: projectLine(p, mine.some(waitsForImage)),
+      image,
+      imageHint: selected && !!image?.hint,
       agents,
       problem: p.problem,
     }
@@ -139,8 +148,10 @@ function summaryRows(s: Summary): ProjectRow[] {
     removing: !!p.removing,
     token: !!p.token_blocked,
     hint: null,
-    warn: null,
-    image: null,
+    tokenNeeded: !!p.token_missing,
+    warn: p.token_warn ?? null,
+    image: p.image ? { warn: p.image.warn, text: p.image.text, hint: false } : null,
+    imageHint: false,
     agents: s.agents
       .filter((a) => a.project === p.name && (a.status === 'working' || a.status === 'needs_you'))
       .map((a) => ({ ticket: a.ticket, asking: a.status === 'needs_you', runs: a.status === 'working' })),

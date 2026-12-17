@@ -3490,6 +3490,7 @@ fn group_app() -> App {
         blocked: 0,
         token_blocked: false,
         removing: false,
+        ..Default::default()
     };
     let mut mac = Summary::idle(crate::computers::this_computer());
     mac.state = LinkState::Local;
@@ -3678,4 +3679,87 @@ fn a_long_flash_and_a_long_project_name_end_in_an_ellipsis_at_60_columns() {
     assert_eq!(text_of(&line), "a-very-long-project…");
     let fits = crate::tui::theme::fit_line(ratatui::text::Line::from("short"), 20);
     assert_eq!(text_of(&fits), "short");
+}
+
+fn two_needy_projects() -> App {
+    let mut a = app(vec![]);
+    let entry = |n: &str| {
+        json!({"name": n, "repo_url": "https://github.com/o/r", "github_token": {"link": "https://x"},
+        "toolchains": [{"id": "rust", "source": "owner", "state": "needs_image"}]})
+    };
+    a.set_projects(vec![entry("alpha"), entry("beta")]);
+    a
+}
+
+fn left_text(a: &App, w: usize) -> Vec<String> {
+    super::left::tree_rows(a, w)
+        .iter()
+        .map(|r| r.line.to_string())
+        .collect()
+}
+
+#[test]
+fn every_project_shows_its_status_but_only_the_selected_one_its_hints() {
+    let mut a = two_needy_projects();
+    a.project = Some("alpha".into());
+    let rows = left_text(&a, 60);
+    let count = |s: &str| rows.iter().filter(|r| r.contains(s)).count();
+    assert_eq!(count("⚠ needs an image"), 2, "{rows:?}");
+    assert_eq!(count("T then b builds it"), 1, "{rows:?}");
+    assert_eq!(count("t: set the GitHub token"), 1, "{rows:?}");
+    assert_eq!(count("GitHub token needed"), 1, "{rows:?}");
+    let at = |s: &str| rows.iter().position(|r| r.contains(s)).unwrap();
+    assert!(at("t: set the GitHub token") < at("beta"), "{rows:?}");
+    assert!(at("GitHub token needed") > at("beta"), "{rows:?}");
+    // the selection moves: the rows stay, the hints follow it
+    a.project = Some("beta".into());
+    let rows = left_text(&a, 60);
+    let count = |s: &str| rows.iter().filter(|r| r.contains(s)).count();
+    assert_eq!(count("⚠ needs an image"), 2, "{rows:?}");
+    assert_eq!(count("T then b builds it"), 1, "{rows:?}");
+    assert_eq!(count("GitHub token needed"), 1, "{rows:?}");
+    assert!(
+        rows.iter()
+            .position(|r| r.contains("GitHub token needed"))
+            .unwrap()
+            < rows.iter().position(|r| r.contains("beta")).unwrap(),
+        "{rows:?}"
+    );
+    // a narrow column ellipsizes the status rows
+    let narrow = left_text(&a, 12);
+    assert!(narrow.iter().any(|r| r.contains('…')), "{narrow:?}");
+}
+
+#[test]
+fn the_selected_project_stays_visible_with_the_extra_status_rows() {
+    let mut a = two_needy_projects();
+    a.project = Some("beta".into());
+    let (b, _) = render(&a, &Layout::default(), 100, 12);
+    assert!(body(&b).contains("beta"), "{}", body(&b));
+}
+
+#[test]
+fn another_computers_projects_show_their_status() {
+    use crate::computers::overview::{LinkState, Summary};
+    let mut a = app(vec![]);
+    let mut s = Summary::idle("other");
+    s.state = LinkState::Connected;
+    s.projects = vec![
+        serde_json::from_value(
+            json!({"name": "far", "needs_you": 0, "working": 0, "blocked": 0,
+            "image": {"warn": true, "text": "⚠ needs an image"}, "token_missing": true}),
+        )
+        .unwrap(),
+    ];
+    a.overview = vec![s];
+    let rows = left_text(&a, 60);
+    assert!(
+        rows.iter().any(|r| r.contains("⚠ needs an image")),
+        "{rows:?}"
+    );
+    assert!(
+        rows.iter().any(|r| r.contains("GitHub token needed")),
+        "{rows:?}"
+    );
+    assert!(!rows.iter().any(|r| r.contains("builds it")), "{rows:?}");
 }

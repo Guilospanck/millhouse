@@ -114,7 +114,36 @@ impl Summary {
     }
 }
 
+/// A status line under a project row: `warn` is the warning colour, else faint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusLine {
+    pub warn: bool,
+    pub text: String,
+}
+
+/// What a project's list entry says it needs, for the rows under it in the left part:
+/// its image line, whether no GitHub token is stored, and the token warning (7 days or fewer).
+/// `waits`: a ticket of the project waits for an image.
+pub fn project_needs(entry: &Value, waits: bool) -> (Option<StatusLine>, bool, Option<String>) {
+    let image = crate::tui::image_box::project_line(entry, waits)
+        .map(|(warn, text, _)| StatusLine { warn, text });
+    let token = entry
+        .get("github_token")
+        .filter(|t| t.get("link").is_some_and(Value::is_string));
+    let on_github = entry
+        .get("repo_url")
+        .and_then(Value::as_str)
+        .and_then(crate::gh::github_slug)
+        .is_some();
+    let days = token.and_then(|t| t.get("days_left")?.as_i64());
+    let missing = on_github && token.is_some() && days.is_none();
+    let warn = days
+        .filter(|d| *d <= 7)
+        .map(|d| format!("⚠ token {}", crate::tui::toasts::expiry_phrase(d)));
+    (image, missing, warn)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectSummary {
     pub name: String,
     pub needs_you: usize,
@@ -125,6 +154,15 @@ pub struct ProjectSummary {
     pub token_blocked: bool,
     #[serde(default)]
     pub removing: bool,
+    /// Its image line (`⚠ needs an image`, the image work).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<StatusLine>,
+    /// No GitHub token is stored for its repository.
+    #[serde(default)]
+    pub token_missing: bool,
+    /// `⚠ token expires in N days`, when 7 days or fewer are left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_warn: Option<String>,
 }
 
 /// One ticket an agent works on, waits on the owner for, or keeps a session of.
@@ -170,13 +208,25 @@ pub fn summarize(
         .unwrap_or(&empty)
         .iter()
         .filter_map(|p| {
+            let name = text(&p["name"]).filter(|n| !n.is_empty())?;
+            let waits = tickets.as_array().unwrap_or(&empty).iter().any(|e| {
+                let t = &e["ticket"];
+                e["kind"] == "ok"
+                    && t["status"] == "blocked"
+                    && t["blocked_kind"].as_str() == Some(crate::toolchains::IMAGE_KIND)
+                    && text(&t["project"]).as_deref() == Some(name.as_str())
+            });
+            let (image, token_missing, token_warn) = project_needs(p, waits);
             Some(ProjectSummary {
-                name: text(&p["name"]).filter(|n| !n.is_empty())?,
+                name,
                 needs_you: 0,
                 working: 0,
                 blocked: 0,
                 token_blocked: false,
                 removing: !p["removing"].is_null(),
+                image,
+                token_missing,
+                token_warn,
             })
         })
         .collect();
@@ -208,6 +258,7 @@ pub fn summarize(
                     blocked: 0,
                     token_blocked: false,
                     removing: false,
+                    ..Default::default()
                 });
                 out.len() - 1
             }
@@ -738,6 +789,7 @@ mod tests {
                     blocked: 1,
                     token_blocked: true,
                     removing: false,
+                    ..Default::default()
                 },
                 ProjectSummary {
                     name: "api".into(),
@@ -746,6 +798,7 @@ mod tests {
                     blocked: 0,
                     token_blocked: false,
                     removing: false,
+                    ..Default::default()
                 },
             ]
         );
@@ -980,6 +1033,7 @@ mod tests {
                 blocked: 0,
                 token_blocked: false,
                 removing: true,
+                ..Default::default()
             }],
             agents: vec![AgentSummary {
                 ticket: "web/T-1".into(),

@@ -442,7 +442,7 @@
       "web": "web/src/lib/computer.ts"
     },
     {
-      "rule": "left part (a group per computer with its state, projects, their agents, token rows)",
+      "rule": "left part (a group per computer with its state, projects, their agents, token rows; every project of every computer shows its status lines all the time - needs an image, image work, GitHub token needed, token expiry - and only the selected project adds the key hints, T then b builds it, t: set the GitHub token)",
       "rust": "src/tui/view/left.rs",
       "web": "web/src/lib/left.ts"
     },
