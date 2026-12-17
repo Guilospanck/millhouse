@@ -77,8 +77,28 @@ impl ClaudeLink for Arc<FakeClaude> {
     }
 }
 
+/// A pre-check that answers `reply` and notes each token it is given.
+struct FakePrecheck {
+    reply: Mutex<crate::claude_precheck::Precheck>,
+    seen: Mutex<Vec<String>>,
+}
+
+impl crate::claude_precheck::TokenPrecheck for Arc<FakePrecheck> {
+    fn precheck<'a>(
+        &'a self,
+        token: &'a str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = crate::claude_precheck::Precheck> + Send + 'a>,
+    > {
+        self.seen.lock().unwrap().push(token.to_string());
+        let r = self.reply.lock().unwrap().clone();
+        Box::pin(async move { r })
+    }
+}
+
 struct Rig {
     env: GuidedEnv<FakeOptions>,
+    precheck: Arc<FakePrecheck>,
     shell: Arc<FakeShell>,
     provider: Arc<FakeProvider>,
     server: Arc<FakeServer>,
@@ -125,7 +145,12 @@ fn rig(home: &Path, options: Value) -> Rig {
         registered: Ok(true),
         adds: Mutex::new(0),
     });
+    let precheck = Arc::new(FakePrecheck {
+        reply: Mutex::new(crate::claude_precheck::Precheck::Works),
+        seen: Mutex::new(vec![]),
+    });
     let env = GuidedEnv {
+        precheck: Box::new(precheck.clone()),
         cfg,
         home: home.to_path_buf(),
         shell: Box::new(Shared(shell.clone())),
@@ -149,6 +174,7 @@ fn rig(home: &Path, options: Value) -> Rig {
     };
     Rig {
         env,
+        precheck,
         shell,
         provider,
         server,
@@ -476,9 +502,15 @@ async fn claude_agents_without_the_provider_wants_the_token() {
     o["providers_existing"] = json!([]);
     let r = rig(d.path(), o);
     let rep = verify(&r.env, StepId::ClaudeAgents).await;
-    assert_eq!(rep.outcome, Outcome::NeedsYou(NeedsYou::ClaudeToken));
+    assert_eq!(
+        rep.outcome,
+        Outcome::NeedsYou(NeedsYou::ClaudeToken { said: None })
+    );
     let rep = act(&r.env, StepId::ClaudeAgents).await;
-    assert_eq!(rep.outcome, Outcome::NeedsYou(NeedsYou::ClaudeToken));
+    assert_eq!(
+        rep.outcome,
+        Outcome::NeedsYou(NeedsYou::ClaudeToken { said: None })
+    );
 }
 
 #[tokio::test]
@@ -531,16 +563,16 @@ async fn provider_already_there_passes_on_reverify() {
     let r = rig(d.path(), good_options());
     *r.provider.reply.lock().unwrap() =
         Some("osh mcp provider add exited with 1: provider claude-code already exists".into());
-    let rep = store_claude_token(&r.env, "sk-ant-oat01-test").await;
+    let rep = store_claude_token(&r.env, "sk-ant-oat01-test", false).await;
     assert_eq!(rep.outcome, Outcome::Passed { note: None });
     // Already there: the pasted token replaces its credential.
     assert_eq!(
         *r.provider.calls.lock().unwrap(),
         ["claude-code", "update claude-code"]
     );
-    assert_eq!(rep.ran[0].cmd, "osh mcp provider add claude-code");
+    assert_eq!(rep.ran[1].cmd, "osh mcp provider add claude-code");
     assert_eq!(
-        (rep.ran[1].cmd.as_str(), rep.ran[1].note.as_str()),
+        (rep.ran[2].cmd.as_str(), rep.ran[2].note.as_str()),
         ("osh mcp provider update claude-code", "token sent on stdin")
     );
 }
@@ -553,7 +585,7 @@ async fn a_failed_update_of_an_existing_provider_is_a_failure_without_the_token(
         Some("osh mcp provider add exited with 1: provider claude-code already exists".into());
     *r.provider.update_reply.lock().unwrap() =
         Some("osh mcp provider update exited with 1: refused".into());
-    let rep = store_claude_token(&r.env, "tok-test-value").await;
+    let rep = store_claude_token(&r.env, "tok-test-value", false).await;
     let Outcome::Failed(why) = &rep.outcome else {
         panic!("{:?}", rep.outcome)
     };
@@ -599,11 +631,72 @@ fn provider_update_sends_the_token_on_stdin_only_and_redacts_errors() {
 async fn stored_token_is_sent_and_reverified() {
     let d = tempfile::tempdir().unwrap();
     let r = rig(d.path(), good_options());
-    let rep = store_claude_token(&r.env, "sk-ant-oat01-test").await;
+    let rep = store_claude_token(&r.env, "sk-ant-oat01-test", false).await;
     assert_eq!(rep.outcome, Outcome::Passed { note: None });
     assert_eq!(
         ran(&rep),
-        [("osh mcp provider add claude-code", "token sent on stdin")]
+        [
+            (
+                "claude -p (the pasted token's check)",
+                "Claude accepted the token"
+            ),
+            ("osh mcp provider add claude-code", "token sent on stdin")
+        ]
+    );
+    assert_eq!(*r.precheck.seen.lock().unwrap(), ["sk-ant-oat01-test"]);
+}
+
+#[tokio::test]
+async fn a_refused_or_unchecked_token_is_never_stored_and_y_stores_it_unchecked() {
+    use crate::claude_precheck::Precheck;
+    let d = tempfile::tempdir().unwrap();
+    let r = rig(d.path(), good_options());
+    // Refused by Claude: nothing stored, the reason said (without the token).
+    *r.precheck.reply.lock().unwrap() =
+        Precheck::Refused("401 OAuth access token is invalid: sk-ant-oat01-test".into());
+    let rep = store_claude_token(&r.env, " sk-ant-oat01-test\n", false).await;
+    assert_eq!(
+        rep.outcome,
+        Outcome::NeedsYou(NeedsYou::ClaudeToken {
+            said: Some(TokenSaid::Refused(
+                "this token was refused by Claude: 401 OAuth access token is invalid: [token]"
+                    .into()
+            ))
+        })
+    );
+    assert!(
+        r.provider.calls.lock().unwrap().is_empty(),
+        "a refused token was stored"
+    );
+    assert!(!format!("{rep:?}").contains("sk-ant-oat01-test"));
+    // Could not tell: nothing stored either.
+    *r.precheck.reply.lock().unwrap() = Precheck::Unchecked("offline".into());
+    let rep = store_claude_token(&r.env, "sk-ant-oat01-test", false).await;
+    assert_eq!(
+        rep.outcome,
+        Outcome::NeedsYou(NeedsYou::ClaudeToken {
+            said: Some(TokenSaid::Unchecked(
+                "could not check the token: offline".into()
+            ))
+        })
+    );
+    assert!(r.provider.calls.lock().unwrap().is_empty());
+    // Store anyway: no pre-check, stored.
+    let seen = r.precheck.seen.lock().unwrap().len();
+    let rep = store_claude_token(&r.env, "sk-ant-oat01-test", true).await;
+    assert_eq!(rep.outcome, Outcome::Passed { note: None });
+    assert_eq!(
+        r.precheck.seen.lock().unwrap().len(),
+        seen,
+        "store anyway checked it"
+    );
+    assert_eq!(*r.provider.calls.lock().unwrap(), ["claude-code"]);
+    assert_eq!(
+        ran(&rep)[0],
+        (
+            "claude -p (the pasted token's check)",
+            "skipped: you chose to store it anyway"
+        )
     );
 }
 
@@ -613,7 +706,7 @@ async fn a_failed_add_is_a_failure_without_the_token() {
     let r = rig(d.path(), good_options());
     *r.provider.reply.lock().unwrap() =
         Some("osh mcp provider add exited with 2: bad sk-ant-oat01-test".into());
-    let rep = store_claude_token(&r.env, "sk-ant-oat01-test").await;
+    let rep = store_claude_token(&r.env, "sk-ant-oat01-test", false).await;
     let Outcome::Failed(why) = &rep.outcome else {
         panic!("{:?}", rep.outcome)
     };
@@ -752,7 +845,7 @@ async fn a_token_cut_off_by_the_stderr_limit_is_still_redacted() {
     );
     with_osh_add(&mut r, program);
     let token = "sk-ant-oat01-abcdefghijklmnop";
-    let rep = store_claude_token(&r.env, token).await;
+    let rep = store_claude_token(&r.env, token, false).await;
     let Outcome::Failed(why) = &rep.outcome else {
         panic!("{:?}", rep.outcome)
     };
@@ -776,7 +869,7 @@ async fn a_padded_token_is_trimmed_before_it_is_sent_and_redacted() {
         ),
     );
     with_osh_add(&mut r, program);
-    let rep = store_claude_token(&r.env, "  sk-ant-oat01-test \n").await;
+    let rep = store_claude_token(&r.env, "  sk-ant-oat01-test \n", false).await;
     assert_eq!(
         std::fs::read_to_string(&stdin).unwrap(),
         "sk-ant-oat01-test"
@@ -824,7 +917,7 @@ fn the_step_futures_can_be_spawned() {
     let r = rig(d.path(), good_options());
     send(&verify(&r.env, StepId::OshMcp));
     send(&act(&r.env, StepId::ClaudeAgents));
-    send(&store_claude_token(&r.env, "x"));
+    send(&store_claude_token(&r.env, "x", false));
 }
 
 /// The env of `rig` with the real guided shell running the fake `osh` script `body`.

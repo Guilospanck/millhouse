@@ -82,11 +82,11 @@ keys go to osh setup  0 of 6 required done  this Mac                            
 │  · connect your Claude         ││  token  ••••••••••••••••••••••••▏                                                  │
 │                                ││  paste only (typing is off) · backspace clears · enter stores · esc back           │
 │                                ││                                                                                    │
-│                                ││  The token goes straight to osh (osh mcp provider add claude-code). millhouse      │
-│                                ││  never reads it from the pane, never writes it to its files, never shows it, and   │
-│                                ││  forgets it once osh has it.                                                       │
-│                                ││                                                                                    │
-│                                ││                                                                                    │
+│                                ││  millhouse first checks the token with claude -p on this computer (handed over on  │
+│                                ││  a pipe, never in its arguments or environment, with a private empty home), then   │
+│                                ││  gives it to osh (osh mcp provider add claude-code). A refused token is never      │
+│                                ││  stored. millhouse never reads it from the pane, never writes it to its files,     │
+│                                ││  never shows it, and forgets it once osh has it.                                   │
 │                                ││                                                                                    │
 │                                ││                                                                                    │
 │                                ││                                                                                    │

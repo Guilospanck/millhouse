@@ -1,7 +1,7 @@
 //! The guided setup screen's state and keys. No drawing and no I/O: a key or a report goes
 //! in, the [`Effect`]s the runner must carry out come out.
 
-use crate::setup::guided::{CLAUDE_TOKEN_PREFIX, NeedsYou, Outcome, Report};
+use crate::setup::guided::{CLAUDE_TOKEN_PREFIX, NeedsYou, Outcome, Report, TokenSaid};
 use crate::setup_state::{Ran, SetupState, StepId, StepResult};
 use crate::tui::forms::FormOut;
 use crate::tui::pane::keys::{encode_key, encode_paste};
@@ -134,7 +134,9 @@ impl PaneJob {
 #[derive(Debug)]
 pub enum Effect {
     Run(StepId, Job),
-    StoreToken(Secret),
+    /// The pasted token, and whether it is stored without the pre-check (`y` after one
+    /// that could not tell).
+    StoreToken(Secret, bool),
     RunPane(PaneJob),
     Record(StepId, Option<StepResult>),
     Finish,
@@ -156,6 +158,9 @@ pub struct Guided {
     pub in_pane: bool,
     pub token: Masked,
     pub token_focus: bool,
+    /// A copy of the token sent, kept until its answer: only a pre-check that could not
+    /// tell keeps it longer (for `y`). Zeroed when dropped.
+    pub pending: Option<Secret>,
     pub flash: Option<String>,
     pub help: bool,
     pub quit_armed: bool,
@@ -215,6 +220,7 @@ impl Guided {
             in_pane: false,
             token: Masked::default(),
             token_focus: false,
+            pending: None,
             flash: None,
             help: false,
             quit_armed: false,
@@ -284,6 +290,10 @@ impl Guided {
         now: OffsetDateTime,
     ) -> Vec<Effect> {
         let mut fx = Vec::new();
+        // The copy of a sent token outlives the answer only for `y` (store it anyway).
+        if job == Job::Store && !Self::unchecked(&r.outcome) {
+            self.pending = None;
+        }
         match r.outcome {
             Outcome::Passed { note } => {
                 self.views.insert(step, StepView::Passed { note });
@@ -390,7 +400,10 @@ impl Guided {
                 // stopped run printed none (the screen says how it ended).
                 if code == Some(0)
                     && self.current == Row::Step(StepId::ClaudeAgents)
-                    && *self.view(StepId::ClaudeAgents) == StepView::NeedsYou(NeedsYou::ClaudeToken)
+                    && matches!(
+                        self.view(StepId::ClaudeAgents),
+                        StepView::NeedsYou(NeedsYou::ClaudeToken { .. })
+                    )
                 {
                     self.token_focus = true;
                 }
@@ -547,7 +560,9 @@ impl Guided {
         match self.view(step).clone() {
             StepView::NotYet => self.act(step),
             StepView::NeedsYou(NeedsYou::RunOshSetup { .. }) => self.start_pane(PaneJob::OshSetup),
-            StepView::NeedsYou(NeedsYou::ClaudeToken) => {
+            StepView::NeedsYou(NeedsYou::ClaudeToken { .. }) => {
+                // A new paste: the offer to store the last one anyway ends.
+                self.pending = None;
                 self.token_focus = true;
                 Vec::new()
             }
@@ -598,11 +613,19 @@ impl Guided {
             self.views.insert(step, StepView::Running);
             return vec![Effect::Run(step, Job::Replace)];
         }
+        // After a pre-check that could not tell: store the kept token anyway.
+        if step == StepId::ClaudeAgents
+            && Self::unchecked_view(self.view(step))
+            && let Some(t) = self.pending.take()
+        {
+            self.views.insert(step, StepView::Running);
+            return vec![Effect::StoreToken(t, true)];
+        }
         let job = match self.view(step) {
             StepView::NeedsYou(NeedsYou::InstallOsh { .. }) => PaneJob::InstallOsh,
             StepView::NeedsYou(NeedsYou::UpgradeOsh { .. }) => PaneJob::UpgradeOsh,
             StepView::NeedsYou(NeedsYou::InstallClaude { .. }) => PaneJob::InstallClaude,
-            StepView::NeedsYou(NeedsYou::ClaudeToken) => PaneJob::SetupToken,
+            StepView::NeedsYou(NeedsYou::ClaudeToken { .. }) => PaneJob::SetupToken,
             _ => return Vec::new(),
         };
         if self.pane_running {
@@ -661,9 +684,30 @@ impl Guided {
                     self.pane = None;
                 }
                 self.views.insert(StepId::ClaudeAgents, StepView::Running);
-                vec![Effect::StoreToken(self.token.take())]
+                let t = self.token.take();
+                self.pending = Some(t.copy());
+                vec![Effect::StoreToken(t, false)]
             }
         }
+    }
+
+    /// Whether a store's answer is a pre-check that could not tell.
+    fn unchecked(o: &Outcome) -> bool {
+        matches!(
+            o,
+            Outcome::NeedsYou(NeedsYou::ClaudeToken {
+                said: Some(TokenSaid::Unchecked(_))
+            })
+        )
+    }
+
+    fn unchecked_view(v: &StepView) -> bool {
+        matches!(
+            v,
+            StepView::NeedsYou(NeedsYou::ClaudeToken {
+                said: Some(TokenSaid::Unchecked(_))
+            })
+        )
     }
 
     /// The bottom line: its left words and its key pairs.
@@ -741,7 +785,19 @@ impl Guided {
                     StepView::NeedsYou(NeedsYou::PortTaken { .. }) if !self.pane_running => {
                         vec![("r", "check again"), ("j/k", "step"), ("q", "quit")]
                     }
-                    StepView::NeedsYou(NeedsYou::ClaudeToken) if !self.pane_running => vec![
+                    v @ StepView::NeedsYou(NeedsYou::ClaudeToken { .. })
+                        if !self.pane_running
+                            && self.pending.is_some()
+                            && Self::unchecked_view(v) =>
+                    {
+                        vec![
+                            ("y", "store it anyway"),
+                            ("enter", "paste another token"),
+                            ("j/k", "step"),
+                            ("q", "quit"),
+                        ]
+                    }
+                    StepView::NeedsYou(NeedsYou::ClaudeToken { .. }) if !self.pane_running => vec![
                         ("y", "run claude setup-token"),
                         ("enter", "paste the token"),
                         ("j/k", "step"),

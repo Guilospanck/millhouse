@@ -56,7 +56,7 @@ fn on_token_step() -> Guided {
     g.report(
         StepId::ClaudeAgents,
         Job::Act,
-        rep(Outcome::NeedsYou(NeedsYou::ClaudeToken)),
+        rep(Outcome::NeedsYou(NeedsYou::ClaudeToken { said: None })),
         NOW,
     );
     // the field waits for `y` (claude setup-token) or `enter` (a token the owner has)
@@ -267,7 +267,7 @@ fn a_token_of_the_wrong_shape_is_refused() {
     g.paste("  sk-ant-oat01-abc \n");
     let fx = g.key(code(KeyCode::Enter), NOW);
     match &fx[..] {
-        [Effect::StoreToken(s)] => assert_eq!(s.expose(), "sk-ant-oat01-abc"),
+        [Effect::StoreToken(s, false)] => assert_eq!(s.expose(), "sk-ant-oat01-abc"),
         other => panic!("{other:?}"),
     }
     // a blank paste counts as empty
@@ -284,7 +284,7 @@ fn a_token_copied_across_two_framed_rows_is_pasted_whole() {
     g.paste("sk-ant-oat01-AAAA_bb-12   │ │\n│ │ CCCC-dd_99  ");
     let fx = g.key(code(KeyCode::Enter), NOW);
     match &fx[..] {
-        [Effect::StoreToken(s)] => {
+        [Effect::StoreToken(s, false)] => {
             assert_eq!(s.expose(), "sk-ant-oat01-AAAA_bb-12CCCC-dd_99")
         }
         other => panic!("{other:?}"),
@@ -676,7 +676,7 @@ fn y_runs_claude_setup_token_and_its_end_opens_the_field() {
     g.report(
         StepId::ClaudeAgents,
         Job::Act,
-        rep(Outcome::NeedsYou(NeedsYou::ClaudeToken)),
+        rep(Outcome::NeedsYou(NeedsYou::ClaudeToken { said: None })),
         NOW,
     );
     let (_, keys) = g.hint();
@@ -701,7 +701,7 @@ fn y_runs_claude_setup_token_and_its_end_opens_the_field() {
     );
     g.paste("sk-ant-oat01-abc");
     let fx = g.key(code(KeyCode::Enter), NOW);
-    assert!(matches!(fx[..], [Effect::StoreToken(_)]));
+    assert!(matches!(fx[..], [Effect::StoreToken(_, false)]));
     assert!(
         g.pane.is_none(),
         "the pane that showed the token is dropped"
@@ -805,4 +805,83 @@ fn an_older_server_without_a_pid_and_another_program_get_no_y() {
         assert!(g.key(key('y'), NOW).is_empty());
         assert_eq!(*g.view(StepId::MillhouseServer), StepView::NeedsYou(n));
     }
+}
+
+fn said(s: crate::setup::guided::TokenSaid) -> Outcome {
+    Outcome::NeedsYou(NeedsYou::ClaudeToken { said: Some(s) })
+}
+
+#[test]
+fn a_token_the_check_could_not_tell_is_stored_only_on_y() {
+    use crate::setup::guided::TokenSaid;
+    let mut g = on_token_step();
+    g.paste("sk-ant-oat01-abc");
+    let fx = g.key(code(KeyCode::Enter), NOW);
+    assert!(matches!(fx[..], [Effect::StoreToken(_, false)]));
+    // Refused: nothing kept, `y` runs claude setup-token as before.
+    g.report(
+        StepId::ClaudeAgents,
+        Job::Store,
+        rep(said(TokenSaid::Refused(
+            "this token was refused by Claude: 401".into(),
+        ))),
+        NOW,
+    );
+    assert!(g.pending.is_none());
+    let (_, keys) = g.hint();
+    assert_eq!(keys[0], ("y", "run claude setup-token"));
+    // Could not tell: `y` stores the same token, unchecked.
+    assert!(g.key(code(KeyCode::Enter), NOW).is_empty());
+    g.paste("sk-ant-oat01-abc");
+    g.key(code(KeyCode::Enter), NOW);
+    g.report(
+        StepId::ClaudeAgents,
+        Job::Store,
+        rep(said(TokenSaid::Unchecked(
+            "could not check the token: offline".into(),
+        ))),
+        NOW,
+    );
+    let (_, keys) = g.hint();
+    assert_eq!(
+        keys,
+        [
+            ("y", "store it anyway"),
+            ("enter", "paste another token"),
+            ("j/k", "step"),
+            ("q", "quit")
+        ]
+    );
+    let fx = g.key(key('y'), NOW);
+    match &fx[..] {
+        [Effect::StoreToken(s, true)] => assert_eq!(s.expose(), "sk-ant-oat01-abc"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(*g.view(StepId::ClaudeAgents), StepView::Running);
+    assert!(g.pending.is_none());
+}
+
+#[test]
+fn enter_after_a_check_that_could_not_tell_drops_the_offer() {
+    use crate::setup::guided::TokenSaid;
+    let mut g = on_token_step();
+    g.paste("sk-ant-oat01-abc");
+    g.key(code(KeyCode::Enter), NOW);
+    g.report(
+        StepId::ClaudeAgents,
+        Job::Store,
+        rep(said(TokenSaid::Unchecked(
+            "could not check the token: offline".into(),
+        ))),
+        NOW,
+    );
+    // `enter` opens the field for another token: `y` no longer stores the old one.
+    g.key(code(KeyCode::Enter), NOW);
+    g.key(code(KeyCode::Esc), NOW);
+    assert!(g.pending.is_none());
+    let fx = g.key(key('y'), NOW);
+    assert!(
+        matches!(fx[..], [Effect::RunPane(PaneJob::SetupToken)]),
+        "{fx:?}"
+    );
 }

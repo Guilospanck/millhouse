@@ -135,7 +135,7 @@ fn claude_token_matches_the_mockup() {
     let mut g = guided(&first(4));
     g.views.insert(
         StepId::ClaudeAgents,
-        StepView::NeedsYou(NeedsYou::ClaudeToken),
+        StepView::NeedsYou(NeedsYou::ClaudeToken { said: None }),
     );
     g.token_focus = true;
     g.token.paste(&"x".repeat(24));
@@ -213,8 +213,10 @@ fn find(b: &Buffer, needle: &str) -> (u16, u16) {
 #[test]
 fn glyph_and_frame_colours() {
     let mut g = guided(&first(1));
-    g.views
-        .insert(StepId::OshMcp, StepView::NeedsYou(NeedsYou::ClaudeToken));
+    g.views.insert(
+        StepId::OshMcp,
+        StepView::NeedsYou(NeedsYou::ClaudeToken { said: None }),
+    );
     g.views.insert(
         StepId::Attachments,
         StepView::Failed {
@@ -242,7 +244,7 @@ fn glyph_and_frame_colours() {
     // commands in the body
     g.views.insert(
         StepId::ClaudeAgents,
-        StepView::NeedsYou(NeedsYou::ClaudeToken),
+        StepView::NeedsYou(NeedsYou::ClaudeToken { said: None }),
     );
     g.views
         .insert(StepId::OshMcp, StepView::Passed { note: None });
@@ -261,7 +263,7 @@ fn the_token_is_never_drawn() {
     let mut g = guided(&first(4));
     g.views.insert(
         StepId::ClaudeAgents,
-        StepView::NeedsYou(NeedsYou::ClaudeToken),
+        StepView::NeedsYou(NeedsYou::ClaudeToken { said: None }),
     );
     g.token_focus = true;
     g.token.paste("sk-ant-oat01-SECRET");
@@ -385,7 +387,7 @@ fn token_pane(exit: Option<i32>) -> Guided {
     let mut g = guided(&first(4));
     g.views.insert(
         StepId::ClaudeAgents,
-        StepView::NeedsYou(NeedsYou::ClaudeToken),
+        StepView::NeedsYou(NeedsYou::ClaudeToken { said: None }),
     );
     let mut p = Pane::new((120, 20));
     p.parser
@@ -513,7 +515,7 @@ fn the_token_hint_offers_enter_only_once_a_token_is_pasted() {
     let mut g = guided(&first(4));
     g.views.insert(
         StepId::ClaudeAgents,
-        StepView::NeedsYou(NeedsYou::ClaudeToken),
+        StepView::NeedsYou(NeedsYou::ClaudeToken { said: None }),
     );
     g.token_focus = true;
     let all = |b: &Buffer| (0..b.area.height).map(|y| row(b, y)).collect::<String>();
@@ -531,7 +533,7 @@ fn the_token_steps_wrap_instead_of_being_cut() {
     let mut g = guided(&first(4));
     g.views.insert(
         StepId::ClaudeAgents,
-        StepView::NeedsYou(NeedsYou::ClaudeToken),
+        StepView::NeedsYou(NeedsYou::ClaudeToken { said: None }),
     );
     for w in [60u16, 80] {
         let (b, _) = render(&g, w, 30);
@@ -582,4 +584,43 @@ fn welcome_and_done_keep_their_last_line_and_words_at_60_columns() {
     let t: String = (0..24).map(|y| row(&b, y)).collect::<Vec<_>>().join("\n");
     assert!(t.contains("or one you have)"), "{t}");
     assert!(t.contains("press enter to open the board"), "{t}");
+}
+
+#[test]
+fn the_token_step_says_what_the_pre_check_found() {
+    use crate::setup::guided::TokenSaid;
+    let mut g = guided(&first(4));
+    g.views.insert(
+        StepId::ClaudeAgents,
+        StepView::NeedsYou(NeedsYou::ClaudeToken {
+            said: Some(TokenSaid::Refused(
+                "this token was refused by Claude: 401".into(),
+            )),
+        }),
+    );
+    let (b, _) = render(&g, 120, 34);
+    let t: String = (0..34).map(|y| row(&b, y)).collect::<Vec<_>>().join("\n");
+    assert!(
+        t.contains("this token was refused by Claude: 401 · nothing stored"),
+        "{t}"
+    );
+    assert!(t.contains("run claude setup-token"), "{t}");
+    g.views.insert(
+        StepId::ClaudeAgents,
+        StepView::NeedsYou(NeedsYou::ClaudeToken {
+            said: Some(TokenSaid::Unchecked(
+                "could not check the token: offline".into(),
+            )),
+        }),
+    );
+    g.pending = Some({
+        let mut m = crate::tui::token_box::Masked::default();
+        m.paste("sk-ant-oat01-abc");
+        m.take()
+    });
+    let (b, _) = render(&g, 120, 34);
+    let t: String = (0..34).map(|y| row(&b, y)).collect::<Vec<_>>().join("\n");
+    assert!(t.contains("y stores it anyway"), "{t}");
+    assert!(t.contains("store it anyway"), "{t}");
+    assert!(!t.contains("sk-ant-oat01-abc"), "the token is on screen");
 }

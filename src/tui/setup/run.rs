@@ -84,7 +84,7 @@ pub async fn run_guided(
 /// What a worker thread does.
 enum Work {
     Run(StepId, Job),
-    Store(Secret),
+    Store(Secret, bool),
 }
 
 fn oe<E: std::fmt::Display>(e: E) -> io::Error {
@@ -101,7 +101,7 @@ fn spawn_work<O: OptionsSource + Send + Sync + 'static>(
     std::thread::spawn(move || {
         let (step, job) = match &work {
             Work::Run(s, j) => (*s, *j),
-            Work::Store(_) => (StepId::ClaudeAgents, Job::Store),
+            Work::Store(..) => (StepId::ClaudeAgents, Job::Store),
         };
         let report = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -116,7 +116,9 @@ fn spawn_work<O: OptionsSource + Send + Sync + 'static>(
                     Work::Run(s, Job::Verify) => verify(&env, *s).await,
                     Work::Run(_, Job::Replace) => replace_old_server(&env).await,
                     Work::Run(s, _) => act(&env, *s).await,
-                    Work::Store(t) => store_claude_token(&env, t.expose()).await,
+                    Work::Store(t, unchecked) => {
+                        store_claude_token(&env, t.expose(), *unchecked).await
+                    }
                 }
             }),
         };
@@ -140,7 +142,7 @@ impl<O: OptionsSource + Send + Sync + 'static> Loop<O> {
         for e in fx {
             match e {
                 Effect::Run(s, j) => self.queue.push_back(Work::Run(s, j)),
-                Effect::StoreToken(t) => self.queue.push_back(Work::Store(t)),
+                Effect::StoreToken(t, unchecked) => self.queue.push_back(Work::Store(t, unchecked)),
                 Effect::RunPane(job) => self.run_pane(g, job),
                 // A small file, replaced with a rename under its lock: kept on this thread
                 // so records land in order (each reads the file, changes one step, writes).

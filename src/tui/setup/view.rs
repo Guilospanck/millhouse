@@ -3,7 +3,7 @@
 //! bullets by its length only.
 
 use super::model::{Guided, PaneJob, Row, StepView, Then, this_computer_label};
-use crate::setup::guided::NeedsYou;
+use crate::setup::guided::{NeedsYou, TokenSaid};
 use crate::setup_state::{Ran, StepId};
 use crate::tui::theme::{self, bold, bright, faint, fg, text};
 use crate::tui::view::fit_hint;
@@ -844,7 +844,7 @@ fn not_passed(
             out.push(blank());
             out.push(press("run osh setup"));
         }
-        StepView::NeedsYou(NeedsYou::ClaudeToken) => token(g, w, out),
+        StepView::NeedsYou(NeedsYou::ClaudeToken { said }) => token(g, said.as_ref(), w, out),
         StepView::NeedsYou(NeedsYou::OtherProviders { fix }) => {
             para(&format!("osh still needs: {fix}"), w, out);
             out.push(blank());
@@ -995,7 +995,21 @@ fn not_registered(why: Option<&str>, w: usize, out: &mut Vec<Line<'static>>) {
 
 /// The token step: numbered steps and the masked field. The field is drawn by its length
 /// only.
-fn token(g: &Guided, w: usize, out: &mut Vec<Line<'static>>) {
+fn token(g: &Guided, said: Option<&TokenSaid>, w: usize, out: &mut Vec<Line<'static>>) {
+    // What the pre-check of the last pasted token found (nothing was stored).
+    if let Some(s) = said {
+        let text = match s {
+            TokenSaid::Refused(t) => format!("{t} · nothing stored; paste another token"),
+            TokenSaid::Unchecked(t) if g.pending.is_some() => {
+                format!("{t} · nothing stored; y stores it anyway")
+            }
+            TokenSaid::Unchecked(t) => format!("{t} · nothing stored"),
+        };
+        for l in theme::wrap(&text, w) {
+            out.push(ind(vec![sp(l, fg(theme::FAILED))]));
+        }
+        out.push(blank());
+    }
     // each step wraps under its own text
     for (n, rest) in [
         ("1", "press y: claude setup-token runs in a pane here"),
@@ -1041,14 +1055,32 @@ fn token_field(g: &Guided, w: usize, out: &mut Vec<Line<'static>>) {
         };
         out.push(ind(vec![sp(keys, faint())]));
     } else {
-        let mut keys = keyed("y", "run claude setup-token");
+        let anyway = g.pending.is_some()
+            && matches!(
+                g.view(StepId::ClaudeAgents),
+                StepView::NeedsYou(NeedsYou::ClaudeToken {
+                    said: Some(TokenSaid::Unchecked(_))
+                })
+            );
+        let mut keys = if anyway {
+            keyed("y", "store it anyway")
+        } else {
+            keyed("y", "run claude setup-token")
+        };
         keys.push(Span::raw("   "));
-        keys.extend(keyed("enter", "paste a token you have"));
+        keys.extend(keyed(
+            "enter",
+            if anyway {
+                "paste another token"
+            } else {
+                "paste a token you have"
+            },
+        ));
         out.push(ind(keys));
     }
     out.push(blank());
     para(
-        "The token goes straight to osh (osh mcp provider add claude-code). millhouse never reads it from the pane, never writes it to its files, never shows it, and forgets it once osh has it.",
+        "millhouse first checks the token with claude -p on this computer (handed over on a pipe, never in its arguments or environment, with a private empty home), then gives it to osh (osh mcp provider add claude-code). A refused token is never stored. millhouse never reads it from the pane, never writes it to its files, never shows it, and forgets it once osh has it.",
         w,
         out,
     );
@@ -1061,7 +1093,10 @@ fn token_screen(g: &Guided) -> bool {
     g.pane.is_some()
         && g.pane_kind() == PaneJob::SetupToken
         && g.shown == Row::Step(StepId::ClaudeAgents)
-        && *g.view(StepId::ClaudeAgents) == StepView::NeedsYou(NeedsYou::ClaudeToken)
+        && matches!(
+            g.view(StepId::ClaudeAgents),
+            StepView::NeedsYou(NeedsYou::ClaudeToken { .. })
+        )
 }
 
 /// [`token_screen`]: the pane above, the step's box under it. Gives the pane's rect.

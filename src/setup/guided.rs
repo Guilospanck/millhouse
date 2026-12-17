@@ -249,6 +249,8 @@ pub struct GuidedEnv<O> {
     pub provider: Box<dyn ProviderAdd>,
     pub server: Box<dyn ServerStart>,
     pub claude: Box<dyn ClaudeLink>,
+    /// Checks a pasted Claude token before it is stored (this computer's `claude -p`).
+    pub precheck: Box<dyn crate::claude_precheck::TokenPrecheck>,
     /// Where `osh` and `claude` are looked for (a configured osh path is used as it is).
     pub places: Places,
     /// What the pane runs to install osh, and Claude Code.
@@ -305,6 +307,11 @@ impl GuidedEnv<RealOptions> {
             claude: Box::new(RealClaude {
                 places: places.clone(),
             }),
+            precheck: Box::new(crate::claude_precheck::HostClaude {
+                places: places.clone(),
+                limit: Duration::from_secs(crate::claude_precheck::PRECHECK_SECS),
+                temp_in: None,
+            }),
             osh_install: osh_install_here(&places),
             claude_install: claude_install(),
             ports: Box::new(port_holder::RealPorts::new(home)),
@@ -339,7 +346,11 @@ pub enum NeedsYou {
     InstallClaude {
         with: String,
     },
-    ClaudeToken,
+    /// No `claude-code` provider: paste a token. `said` is what the pre-check of the last
+    /// one pasted found (nothing was stored).
+    ClaudeToken {
+        said: Option<TokenSaid>,
+    },
     OtherProviders {
         fix: String,
     },
@@ -356,6 +367,15 @@ pub enum NeedsYou {
     PortTaken {
         text: String,
     },
+}
+
+/// Why a pasted token was not stored: the pre-check's finding, said as it is.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TokenSaid {
+    /// Claude refused it: paste another.
+    Refused(String),
+    /// The check could not tell: `y` stores it anyway.
+    Unchecked(String),
 }
 
 /// How a step stands. From `verify`, `Failed("")` means "not done yet".
@@ -608,12 +628,59 @@ pub async fn replace_old_server<O>(env: &GuidedEnv<O>) -> Report {
     }
 }
 
-/// Sends the pasted Claude token to osh (stdin only), then checks the step again. A
-/// provider that exists already gets the token as its new credential (`provider update`).
-pub async fn store_claude_token<O: OptionsSource>(env: &GuidedEnv<O>, token: &str) -> Report {
+/// Pre-checks the pasted Claude token (this computer's `claude -p`, the token on a pipe;
+/// skipped when `unchecked`, the owner's `y` after a check that could not tell), sends it
+/// to osh (stdin only), then checks the step again. A provider that exists already gets
+/// the token as its new credential (`provider update`). Refused, or a check that could not
+/// tell, stores nothing and says why (`NeedsYou::ClaudeToken`'s `said`).
+pub async fn store_claude_token<O: OptionsSource>(
+    env: &GuidedEnv<O>,
+    token: &str,
+    unchecked: bool,
+) -> Report {
+    use crate::claude_precheck::Precheck;
     // osh trims what it reads, so osh's errors hold the trimmed token: redact that one.
     let token = token.trim();
     let mut ran = vec![];
+    const PRE: &str = "claude -p (the pasted token's check)";
+    let said = if unchecked {
+        ran.push(Ran {
+            cmd: PRE.into(),
+            note: "skipped: you chose to store it anyway".into(),
+        });
+        None
+    } else {
+        match env.precheck.precheck(token).await {
+            Precheck::Works => {
+                ran.push(Ran {
+                    cmd: PRE.into(),
+                    note: "Claude accepted the token".into(),
+                });
+                None
+            }
+            Precheck::Refused(why) => Some(TokenSaid::Refused(format!(
+                "this token was refused by Claude: {}",
+                redact_line(&why, token)
+            ))),
+            Precheck::Unchecked(why) => Some(TokenSaid::Unchecked(format!(
+                "could not check the token: {}",
+                redact_line(&why, token)
+            ))),
+        }
+    };
+    if let Some(said) = said {
+        let note = match &said {
+            TokenSaid::Refused(s) | TokenSaid::Unchecked(s) => format!("{s}; nothing stored"),
+        };
+        ran.push(Ran {
+            cmd: PRE.into(),
+            note,
+        });
+        return Report {
+            outcome: Outcome::NeedsYou(NeedsYou::ClaudeToken { said: Some(said) }),
+            ran,
+        };
+    }
     let failure = match env.provider.add("claude-code", token) {
         Ok(()) => {
             ran.push(sent("add"));
@@ -789,7 +856,7 @@ async fn claude_agents<O: OptionsSource>(env: &GuidedEnv<O>) -> Report {
     };
     let (need, unknown) = missing_providers(&v, &env.cfg);
     if need.iter().any(|p| p == "claude-code") {
-        return Report::bare(Outcome::NeedsYou(NeedsYou::ClaudeToken));
+        return Report::bare(Outcome::NeedsYou(NeedsYou::ClaudeToken { said: None }));
     }
     if !need.is_empty() || !unknown.is_empty() {
         return Report::bare(Outcome::NeedsYou(NeedsYou::OtherProviders {

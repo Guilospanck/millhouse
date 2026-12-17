@@ -41,6 +41,19 @@ impl OptionsSource for Flip {
     }
 }
 
+/// A pre-check that finds every token works.
+struct Works;
+impl crate::claude_precheck::TokenPrecheck for Works {
+    fn precheck<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = crate::claude_precheck::Precheck> + Send + 'a>,
+    > {
+        Box::pin(async { crate::claude_precheck::Precheck::Works })
+    }
+}
+
 struct Provider(Arc<AtomicBool>);
 impl ProviderAdd for Provider {
     fn add(&self, _: &str, _: &str) -> Result<(), String> {
@@ -109,6 +122,7 @@ fn rig(home: &Path, body: &str) -> Rig {
     let shell = Arc::new(FakeShell::new());
     let added = Arc::new(AtomicBool::new(false));
     let env = Arc::new(GuidedEnv {
+        precheck: Box::new(Works),
         cfg,
         home: home.to_path_buf(),
         shell: Box::new(Shared(shell.clone())),
