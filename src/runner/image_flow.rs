@@ -116,6 +116,9 @@ pub struct ImageChoice {
     pub answer: &'static str,
     pub key: &'static str,
     pub steps: Vec<String>,
+    /// One or two short lines on what happens, for the box's closed view (the steps are
+    /// the details).
+    pub blurb: Vec<String>,
     pub keeps: Vec<String>,
     pub loses: Vec<String>,
     /// Why the answer cannot go through now (runs use the sandbox); the box shows it.
@@ -132,6 +135,10 @@ pub struct ImagePreview {
     /// Every registered project of the sandbox (two only for a slug collision).
     pub projects: Vec<String>,
     pub needs: Vec<Need>,
+    /// The decision in plain words (`tessera's agents need Rust. Rust needs a C compiler,
+    /// which the standard sandbox does not have.`), built from `needs`; empty when a need
+    /// has no plain words (the client then shows `needs` as they are).
+    pub summary: String,
     /// The image's name (`mh-tc-<8 hex>`) and its tag.
     pub image: String,
     pub tag: String,
@@ -208,6 +215,39 @@ impl Facts {
         };
         from.iter().map(|e| e.id).collect()
     }
+}
+
+/// What a toolchain that needs an image lacks in the standard sandbox, in plain words;
+/// `None` for one this code has no words for.
+fn plain_lack(id: &str) -> Option<&'static str> {
+    match id {
+        "rust" => Some("a C compiler"),
+        "c" => Some("a C compiler and cmake"),
+        _ => None,
+    }
+}
+
+/// The decision in plain words for `project` and the toolchains `missing`; empty when there
+/// are none or one has no plain words.
+fn plain_summary(project: &str, missing: &[&Entry]) -> String {
+    let mut lacks = vec![];
+    for e in missing {
+        match plain_lack(e.id) {
+            Some(l) => lacks.push((e.label, l)),
+            None => return String::new(),
+        }
+    }
+    if lacks.is_empty() {
+        return String::new();
+    }
+    let names: Vec<&str> = lacks.iter().map(|(n, _)| *n).collect();
+    let mut out = format!("{project}'s agents need {}.", names.join(" and "));
+    for (name, lack) in lacks {
+        out.push_str(&format!(
+            " {name} needs {lack}, which the standard sandbox does not have."
+        ));
+    }
+    out
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
@@ -459,6 +499,19 @@ impl<T: OshTransport> Runner<T> {
             "the old image {} (other sandboxes may use it)",
             f.current_or_base()
         );
+        // what the new image holds, in plain words (the longest of the set's)
+        let with = f
+            .set
+            .iter()
+            .filter_map(|e| plain_lack(e.id))
+            .max_by_key(|l| l.len())
+            .map(|l| format!(" with {l}"))
+            .unwrap_or_default();
+        let first_build = if built {
+            format!("The image {tag} is built already: nothing to build.")
+        } else {
+            format!("Builds a new sandbox image{with} (downloads a lot).")
+        };
         answers
             .iter()
             .map(|a| match a {
@@ -470,6 +523,10 @@ impl<T: OshTransport> Runner<T> {
                         write.clone(),
                         requeue.clone(),
                         format!("the first run creates {sandbox} from {tag}"),
+                    ],
+                    blurb: vec![
+                        format!("{first_build} Then queues the waiting tickets again."),
+                        format!("The first run creates {sandbox} from it."),
                     ],
                     keeps: vec![old.clone()],
                     loses: vec![],
@@ -526,6 +583,15 @@ impl<T: OshTransport> Runner<T> {
                         answer: a.text(),
                         key: a.key(),
                         steps,
+                        blurb: vec![
+                            format!(
+                                "{first_build} Stops the agents of {sandbox}, moves its home \
+                                 into {sandbox} made again from it, and starts them again."
+                            ),
+                            "Tickets, worktrees and conversations come along; the waiting \
+                             tickets are queued again."
+                                .into(),
+                        ],
                         keeps: vec![
                             "the tickets, their worktrees, branches and Claude conversations \
                              (all in /sandbox)"
@@ -573,6 +639,13 @@ impl<T: OshTransport> Runner<T> {
                             requeue.clone(),
                             format!("the next run creates {sandbox} from {tag}"),
                         ],
+                        blurb: vec![
+                            format!(
+                                "{first_build} Deletes {sandbox} with everything in it, then \
+                                 queues the waiting tickets again."
+                            ),
+                            format!("The next run creates {sandbox} from it."),
+                        ],
                         keeps: vec![
                             "the tickets, their comments and attachments, and the saved \
                              runs and transcripts on this computer"
@@ -601,6 +674,11 @@ impl<T: OshTransport> Runner<T> {
                             ),
                             format!("{requeue}; the agents work without {ids}"),
                         ],
+                        blurb: vec![format!(
+                            "Stops asking for {ids} (T adds {it} back) and queues the waiting \
+                             tickets again; the agents work without {it}.",
+                            it = if f.left_out().len() == 1 { "it" } else { "them" },
+                        )],
                         keeps: vec![format!("{sandbox} as it is")],
                         loses: vec![],
                         refused: None,
@@ -728,6 +806,7 @@ impl<T: OshTransport> Runner<T> {
             },
         );
         Ok(ImagePreview {
+            summary: plain_summary(&f.project, &f.missing),
             needs: f
                 .missing
                 .iter()
@@ -1130,6 +1209,31 @@ fn new_code() -> Result<String, ImageFail> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_plain_summary_covers_every_toolchain_that_needs_an_image() {
+        use crate::toolchains::{CATALOG, Install};
+        // every catalog entry that can need an image has plain words
+        for e in CATALOG.iter().filter(|e| e.needs_root()) {
+            assert!(plain_lack(e.id).is_some(), "{}", e.id);
+            let s = plain_summary("bob", &[e]);
+            assert!(s.starts_with("bob's agents need "), "{s}");
+            assert!(s.ends_with("the standard sandbox does not have."), "{s}");
+        }
+        let rust = crate::toolchains::entry("rust").unwrap();
+        let c = crate::toolchains::entry("c").unwrap();
+        assert_eq!(
+            plain_summary("bob", &[rust, c]),
+            "bob's agents need Rust and C / C++. Rust needs a C compiler, which the standard \
+             sandbox does not have. C / C++ needs a C compiler and cmake, which the standard \
+             sandbox does not have."
+        );
+        // none, or one without plain words: empty, the client shows the server's reasons
+        assert_eq!(plain_summary("bob", &[]), "");
+        let go = crate::toolchains::entry("go").unwrap();
+        assert_eq!(go.install, Install::Home);
+        assert_eq!(plain_summary("bob", &[rust, go]), "");
+    }
+
     use super::*;
 
     #[test]

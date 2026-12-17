@@ -12404,6 +12404,27 @@ mod image_flow {
         let y = &p.choices[0];
         assert_eq!((y.answer, y.key), ("build", "y"));
         assert!(y.loses.is_empty(), "{:?}", y.loses);
+        // the decision and each answer in plain words
+        assert_eq!(
+            p.summary,
+            "imga's agents need Rust. Rust needs a C compiler, which the standard sandbox does \
+             not have."
+        );
+        assert_eq!(y.blurb.len(), 2, "{:?}", y.blurb);
+        assert!(
+            y.blurb[0].starts_with("Builds a new sandbox image with a C compiler (downloads a lot)."),
+            "{:?}",
+            y.blurb
+        );
+        assert_eq!(y.blurb[1], "The first run creates mh-p-imga from it.");
+        let n = &p.choices[1];
+        assert_eq!(
+            n.blurb,
+            [
+                "Stops asking for rust (T adds it back) and queues the waiting tickets again; \
+                 the agents work without it."
+            ]
+        );
     }
 
     #[tokio::test]
@@ -12452,6 +12473,11 @@ mod image_flow {
             p.choices[0].steps[0].contains("built already"),
             "{:?}",
             p.choices[0].steps
+        );
+        assert!(
+            p.choices[0].blurb[0].starts_with("The image mh-tc-"),
+            "{:?}",
+            p.choices[0].blurb
         );
         env.runner
             .image_confirm("imgc", &p.confirm_code, "build")
@@ -13403,6 +13429,11 @@ mod migration {
         assert!(steps.contains("archive /sandbox of mh-p-mva"), "{steps}");
         assert!(y.keeps.join("\n").contains("Claude conversations"));
         assert!(p.notes.join("\n").contains("free space"), "{:?}", p.notes);
+        assert!(
+            y.blurb[0].contains("Stops the agents of mh-p-mva, moves its home into mh-p-mva"),
+            "{:?}",
+            y.blurb
+        );
         env.fake.sim().auto(&id, done());
         let r = confirm(env, "mva").await;
         assert_eq!(r["started"], true);
