@@ -12412,7 +12412,8 @@ mod image_flow {
         );
         assert_eq!(y.blurb.len(), 2, "{:?}", y.blurb);
         assert!(
-            y.blurb[0].starts_with("Builds a new sandbox image with a C compiler (downloads a lot)."),
+            y.blurb[0]
+                .starts_with("Builds a new sandbox image with a C compiler (downloads a lot)."),
             "{:?}",
             y.blurb
         );
