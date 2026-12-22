@@ -80,6 +80,9 @@ pub enum Hit {
 #[derive(Debug, Default, Clone)]
 pub struct HitMap {
     pub items: Vec<(Rect, Hit)>,
+    /// Rows drawn cut short (ending in `…`), with their whole text: the pointer resting on
+    /// one shows that text in a tip.
+    pub clipped: Vec<(Rect, String)>,
 }
 
 impl HitMap {
@@ -233,6 +236,10 @@ pub(super) fn paint_rows(
         .enumerate()
     {
         let r = Rect::new(area.x, area.y + i as u16, area.width, 1);
+        if row.line.width() > area.width as usize {
+            let text: String = row.line.spans.iter().map(|s| s.content.as_ref()).collect();
+            hits.clipped.push((r, text.trim().to_string()));
+        }
         let line = theme::fit_line(row.line, area.width as usize);
         let p = Paragraph::new(line).style(row.style.unwrap_or_default());
         f.render_widget(p, r);
@@ -389,6 +396,7 @@ pub fn draw(f: &mut Frame, app: &App, layout: &Layout) -> HitMap {
         part(f, &mut hits, z, main);
         drag_copy(f, &hits, app);
         draw_toasts(f, &mut hits, app);
+        draw_tip(f, &hits, app);
         return hits;
     }
 
@@ -454,7 +462,58 @@ pub fn draw(f: &mut Frame, app: &App, layout: &Layout) -> HitMap {
     drag_copy(f, &hits, app);
     // the toasts come last: over the edges too, so a click on one reaches the toast
     draw_toasts(f, &mut hits, app);
+    draw_tip(f, &hits, app);
     hits
+}
+
+/// The widest the hover tip gets, in columns, border and padding included.
+const TIP_MAX: u16 = 60;
+
+/// The whole text of a cut row the pointer rests on, in a box just under it (above it when
+/// there is no room below). Not a hit: a click goes to what is under it.
+fn draw_tip(f: &mut Frame, hits: &HitMap, app: &App) {
+    let Some((x, y)) = app.hover else { return };
+    if app.drag.is_some() {
+        return;
+    }
+    let Some((row, text)) = hits
+        .clipped
+        .iter()
+        .rev()
+        .find(|(r, _)| x >= r.x && x < r.right() && y >= r.y && y < r.bottom())
+    else {
+        return;
+    };
+    let area = f.area();
+    let max_w = TIP_MAX.min(area.width.saturating_sub(2));
+    if max_w < 5 {
+        return;
+    }
+    let wrapped = super::toasts::lines(text, usize::from(max_w - 4));
+    let wide = wrapped.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+    let w = (wide as u16 + 4).clamp(5, max_w);
+    let h = wrapped.len().max(1) as u16 + 2;
+    let below = row.bottom();
+    let ty = if below + h <= area.bottom() {
+        below
+    } else if row.y >= area.y + h {
+        row.y - h
+    } else {
+        return;
+    };
+    let tx = row.x.min(area.right().saturating_sub(w));
+    let r = Rect::new(tx, ty, w, h);
+    f.render_widget(Clear, r);
+    let lines: Vec<Line> = wrapped
+        .into_iter()
+        .map(|l| Line::from(Span::styled(l, theme::text())))
+        .collect();
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(theme::fg(theme::FRAME_FOCUS))
+        .padding(Padding::horizontal(1))
+        .style(Style::new().bg(theme::paint(theme::BG)));
+    f.render_widget(Paragraph::new(lines).block(block), r);
 }
 
 /// The dragged card's copy, over every part, inside the board; as wide as the card is drawn.

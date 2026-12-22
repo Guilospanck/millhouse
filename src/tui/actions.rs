@@ -1834,6 +1834,9 @@ impl<A: ApiLike> Actor<A> {
         hits: &HitMap,
         now: Instant,
     ) {
+        // a resting pointer shows the whole text of a cut row; any press or wheel hides it
+        app.hover = (matches!(e.kind, MouseEventKind::Moved) && ui.overlay.is_none())
+            .then_some((e.column, e.row));
         if let Some(Overlay::Reader(r)) = &ui.overlay {
             match e.kind {
                 MouseEventKind::ScrollDown => r.wheel(true),

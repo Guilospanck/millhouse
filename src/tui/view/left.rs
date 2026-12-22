@@ -102,7 +102,8 @@ pub(super) fn group_rows(app: &App, s: &Summary, now: OffsetDateTime, w: usize) 
 /// The rows of a computer known by the overview only.
 fn summary_rows(app: &App, s: &Summary, rows: &mut Vec<Row>, w: usize) {
     if s.projects.is_empty() && matches!(s.state, LinkState::Local | LinkState::Connected) {
-        rows.push(Row::new(Line::styled("  no projects", theme::faint())));
+        // under the computer's name (past the `▸ ● `), so it reads as that computer's
+        rows.push(Row::new(Line::styled("    no projects", theme::faint())));
     }
     for p in &s.projects {
         let sel = app.computer == s.name && app.project.as_deref() == Some(p.name.as_str());
@@ -121,7 +122,7 @@ fn summary_rows(app: &App, s: &Summary, rows: &mut Vec<Row>, w: usize) {
                 .selected(sel),
         );
         if p.token_missing {
-            rows.push(status_row(TOKEN_NEEDED.to_string(), theme::faint(), w));
+            rows.push(status_row(TOKEN_NEEDED.to_string(), theme::faint()));
         }
         if let Some(line) = &p.image {
             let style = if line.warn {
@@ -129,10 +130,10 @@ fn summary_rows(app: &App, s: &Summary, rows: &mut Vec<Row>, w: usize) {
             } else {
                 theme::faint()
             };
-            rows.push(status_row(line.text.clone(), style, w));
+            rows.push(status_row(line.text.clone(), style));
         }
         if let Some(text) = &p.token_warn {
-            rows.push(status_row(text.clone(), theme::fg(theme::NEEDS_YOU), w));
+            rows.push(status_row(text.clone(), theme::fg(theme::NEEDS_YOU)));
         }
         for a in s.agents.iter().filter(|a| {
             a.project == p.name && matches!(a.status, Status::Working | Status::NeedsYou)
@@ -270,10 +271,13 @@ fn hint_rows(w: usize) -> Vec<Row> {
 /// The status under a project that has no token stored, for the projects not selected.
 const TOKEN_NEEDED: &str = "GitHub token needed";
 
-/// A status row under a project: indented, ellipsized to the column.
-fn status_row(text: String, style: Style, w: usize) -> Row {
-    let line = Line::from(vec![Span::raw("    "), Span::styled(text, style)]);
-    Row::new(theme::fit_line(line, w))
+/// A status row under a project: indented; `paint_rows` ellipsizes it to the column and
+/// keeps its whole text for the hover tip.
+fn status_row(text: String, style: Style) -> Row {
+    Row::new(Line::from(vec![
+        Span::raw("    "),
+        Span::styled(text, style),
+    ]))
 }
 
 /// The rows of the board's computer, from the board itself.
@@ -335,9 +339,9 @@ fn board_rows(app: &App, computer: &str, rows: &mut Vec<Row>, w: usize) {
             .then(|| crate::tui::token_box::project_hint(app, &name))
             .flatten();
         if let Some(h) = hint {
-            rows.push(status_row(h.to_string(), theme::faint(), w));
+            rows.push(status_row(h.to_string(), theme::faint()));
         } else if token_missing {
-            rows.push(status_row(TOKEN_NEEDED.to_string(), theme::faint(), w));
+            rows.push(status_row(TOKEN_NEEDED.to_string(), theme::faint()));
         }
         if let Some(line) = image {
             let style = if line.warn {
@@ -346,13 +350,13 @@ fn board_rows(app: &App, computer: &str, rows: &mut Vec<Row>, w: usize) {
                 theme::faint()
             };
             let hinted = line.text == crate::tui::image_box::NEEDS_IMAGE;
-            rows.push(status_row(line.text, style, w));
+            rows.push(status_row(line.text, style));
             if sel && hinted {
                 rows.extend(hint_rows(w));
             }
         }
         if let Some(text) = token_warn {
-            rows.push(status_row(text, theme::fg(theme::NEEDS_YOU), w));
+            rows.push(status_row(text, theme::fg(theme::NEEDS_YOU)));
         }
 
         for t in lanes[0].iter().chain(lanes[1].iter()) {

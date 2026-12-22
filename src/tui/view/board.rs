@@ -14,7 +14,7 @@ use crate::tui::input::CardDrag;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Paragraph};
+use ratatui::widgets::{Block, BorderType, Paragraph, Wrap};
 
 const LANES: [(&str, u32); 6] = [
     ("needs you", theme::NEEDS_YOU),
@@ -103,8 +103,9 @@ pub fn draw(
     if inner.width == 0 || inner.height == 0 {
         return;
     }
+    // a message too long for the board wraps between words, so none of it is lost
     let msg = |f: &mut Frame, lines: Vec<Line<'static>>| {
-        f.render_widget(Paragraph::new(lines), inner);
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
     };
     // Off: nothing of before is shown, whatever was loaded.
     let off = app

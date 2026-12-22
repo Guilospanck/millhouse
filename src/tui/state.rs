@@ -155,6 +155,8 @@ pub struct App {
     pub focused: Option<bool>,
     /// The card being dragged on the board, copied from the mouse after each mouse event.
     pub drag: Option<crate::tui::input::CardDrag>,
+    /// The cell the pointer rests on (no button down), for the tip over a cut row.
+    pub hover: Option<(u16, u16)>,
 }
 
 impl Default for App {
@@ -220,6 +222,7 @@ impl Default for App {
             asked_toasted: HashSet::new(),
             focused: None,
             drag: None,
+            hover: None,
         }
     }
 }

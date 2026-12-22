@@ -3652,6 +3652,57 @@ fn no_projects_shows_only_for_a_computer_that_is_on() {
 }
 
 #[test]
+fn no_projects_sits_under_the_computer_name() {
+    let mut a = App::new();
+    let mut s = crate::computers::overview::Summary::idle("mini");
+    s.state = crate::computers::overview::LinkState::Connected;
+    a.overview = vec![s];
+    let t = left_texts(&a);
+    let col = |l: &str, s: &str| l[..l.find(s).unwrap()].chars().count();
+    let note = t.iter().find(|l| l.contains("no projects")).unwrap();
+    assert_eq!(col(note, "no projects"), col(&t[0], "mini"), "{t:?}");
+}
+
+#[test]
+fn a_cut_row_shows_its_whole_text_under_the_pointer() {
+    use crate::computers::overview::{LinkState, Summary};
+    let mut a = app(vec![]);
+    a.overview = vec![Summary {
+        state: LinkState::NotRunning,
+        ..Summary::idle("a-long-computer-name")
+    }];
+    let (_, hits) = render(&a, &Layout::default(), 100, 30);
+    let (r, text) = hits.clipped.first().expect("the header is cut").clone();
+    assert!(text.ends_with("server not running"), "{text}");
+    // no tip until the pointer rests on the row
+    let (b, _) = render(&a, &Layout::default(), 100, 30);
+    assert_eq!(
+        all(&b).matches("server not running").count(),
+        0,
+        "{}",
+        all(&b)
+    );
+    a.hover = Some((r.x + 2, r.y));
+    let (b, _) = render(&a, &Layout::default(), 100, 30);
+    assert!(
+        all(&b).contains("a-long-computer-name server not running"),
+        "{}",
+        all(&b)
+    );
+}
+
+#[test]
+fn a_long_board_message_wraps() {
+    let mut a = app(vec![]);
+    a.reachable = false;
+    a.computer = "lenovo".into();
+    let (b, _) = render(&a, &Layout::default(), 70, 30);
+    let body = body(&b);
+    assert!(body.contains("server not running on"), "{body}");
+    assert!(body.contains("S start it"), "{body}");
+}
+
+#[test]
 fn a_run_waiting_for_a_new_claude_token_says_so() {
     let mut a = App::new();
     a.set_runner(json!({"tickets": [{"id": "T-1", "waiting": "claude_token"}]}));
