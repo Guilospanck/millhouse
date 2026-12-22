@@ -5145,3 +5145,52 @@ async fn a_saved_project_is_selected_under_its_computer() {
     f.run_jobs().await;
     assert_eq!(f.app.board_request, Some(choice("mini", "app", None)));
 }
+
+#[test]
+fn j_k_stops_on_a_computer_with_no_projects_and_on_the_first_project_of_one_with() {
+    use crate::computers::overview::{LinkState, ProjectSummary, Summary};
+    let here = crate::computers::this_computer().to_string();
+    let mut a = App::new();
+    a.computer = here.clone();
+    let on = |name: &str| Summary {
+        state: LinkState::Connected,
+        ..Summary::idle(name)
+    };
+    let mut busy = on("air");
+    busy.projects = vec![ProjectSummary {
+        name: "web".into(),
+        ..Default::default()
+    }];
+    let off = Summary {
+        state: LinkState::Off,
+        ..Summary::idle("box")
+    };
+    a.overview = vec![
+        Summary {
+            state: LinkState::Local,
+            ..Summary::idle(&here)
+        },
+        on("lenovo"),
+        off,
+        busy,
+    ];
+    // the board's computer, with no project, is the row selected: j goes to the next
+    // computer with no projects (asked for, as it is not the board's)
+    super::select::step_left(&mut a, true, 1);
+    let r = a.board_request.clone().expect("lenovo asked for");
+    assert_eq!((r.computer.as_str(), r.project), ("lenovo", None));
+    // an off computer is skipped; one with projects gives its first project
+    super::select::step_left(&mut a, true, 1);
+    let r = a.board_request.clone().expect("air asked for");
+    assert_eq!(
+        (r.computer.as_str(), r.project.as_deref()),
+        ("air", Some("web"))
+    );
+    // and k goes back
+    super::select::step_left(&mut a, false, 1);
+    assert_eq!(a.board_request.clone().unwrap().computer, "lenovo");
+    // back to this computer: no request, nothing of it selected
+    super::select::step_left(&mut a, false, 1);
+    assert!(a.board_request.is_none());
+    assert_eq!(a.project, None);
+}

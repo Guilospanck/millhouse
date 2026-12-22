@@ -66,16 +66,18 @@ const MIN_COL: u16 = 8;
 /// The order lanes get a column as the board widens: done before backlog.
 const LANE_PRIORITY: [usize; 6] = [0, 1, 2, 3, 5, 4];
 
-/// `board · <computer> / <project>`: this computer is `this`. When the width is short the
-/// computer part is ellipsized first (down to 4 cells), then the project's.
+/// `board · <computer> / <project>` (`board · <computer>` with no project selected): this
+/// computer is `this`. When the width is short the computer part is ellipsized first (down
+/// to 4 cells), then the project's.
 fn board_title(app: &App, width: u16) -> String {
-    let Some(p) = app.project.as_deref() else {
-        return "board".to_string();
-    };
     let computer = if app.computer == crate::computers::this_computer() {
         "this"
     } else {
         app.computer.as_str()
+    };
+    let Some(p) = app.project.as_deref() else {
+        let room = (width as usize).saturating_sub(10 + "board · ".chars().count());
+        return format!("board · {}", truncate(computer, room.max(1)));
     };
     // " " + title + " " and the corners, plus room for the hide key.
     let room = (width as usize).saturating_sub(10);

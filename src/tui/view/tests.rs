@@ -3540,7 +3540,8 @@ fn the_left_part_draws_a_group_per_computer() {
     assert_eq!(
         left_texts(&a),
         [
-            &format!("  ● {}  local", crate::computers::this_computer()),
+            // the board's computer is marked, with no project selected too
+            &format!("▸ ● {}  local", crate::computers::this_computer()),
             "  W  web ●1",
             "  ● mini  ssh",
             "  A  api ◉1",
@@ -3649,6 +3650,19 @@ fn no_projects_shows_only_for_a_computer_that_is_on() {
     }
     a.overview.clear();
     assert!(!left_texts(&a).iter().any(|l| l.contains("no projects")));
+}
+
+#[test]
+fn with_no_project_selected_the_board_title_names_its_computer() {
+    let mut a = app(vec![]);
+    a.project = None;
+    a.computer = "lenovo".into();
+    let (b, _) = render(&a, &Layout::default(), 100, 30);
+    assert!(all(&b).contains("board · lenovo "), "{}", all(&b));
+    let mut s = crate::computers::overview::Summary::idle("lenovo");
+    s.state = crate::computers::overview::LinkState::Connected;
+    a.overview = vec![s];
+    assert!(left_texts(&a)[0].starts_with("▸ ● lenovo"));
 }
 
 #[test]

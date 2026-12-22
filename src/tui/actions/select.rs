@@ -171,7 +171,13 @@ pub fn choose(app: &mut App, c: BoardChoice) {
             app.details_scroll = 0;
             app.agent_sel = None;
         }
-        (None, None) => {}
+        // the computer alone (it has no projects): nothing of it is selected
+        (None, None) => {
+            app.project = None;
+            app.ticket = None;
+            app.details_scroll = 0;
+            app.agent_sel = None;
+        }
     }
 }
 
@@ -215,7 +221,7 @@ pub fn step_project(app: &mut App, down: bool) {
         .into_iter()
         .filter_map(|r| match r {
             LeftRow::Project { computer, name } => Some((computer, name)),
-            LeftRow::Agent { .. } => None,
+            LeftRow::Agent { .. } | LeftRow::Computer { .. } => None,
         })
         .collect();
     if names.is_empty() {
@@ -249,6 +255,10 @@ pub fn step_project(app: &mut App, down: bool) {
 /// A row of the left part that the keys walk over.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LeftRow {
+    /// A computer that is on and has no projects: the walk stops on it so it can be chosen.
+    Computer {
+        computer: String,
+    },
     Project {
         computer: String,
         name: String,
@@ -276,6 +286,11 @@ pub fn left_rows(app: &App) -> Vec<LeftRow> {
         if s.name == app.computer && !app.off && !app.projects.is_empty() {
             board_left_rows(app, &mut rows);
             continue;
+        }
+        if s.projects.is_empty() && matches!(s.state, LinkState::Local | LinkState::Connected) {
+            rows.push(LeftRow::Computer {
+                computer: s.name.clone(),
+            });
         }
         for p in &s.projects {
             rows.push(LeftRow::Project {
@@ -345,6 +360,9 @@ pub fn step_left(app: &mut App, down: bool, n: usize) {
             (LeftRow::Project { computer, name }, None) => {
                 *computer == c.computer && c.project.as_ref() == Some(name)
             }
+            (LeftRow::Computer { computer }, None) => {
+                *computer == c.computer && c.project.is_none()
+            }
             _ => false,
         })
     });
@@ -361,6 +379,9 @@ pub fn step_left(app: &mut App, down: bool, n: usize) {
             (LeftRow::Project { computer, name }, None) => {
                 *computer == app.computer && app.project.as_ref() == Some(name)
             }
+            (LeftRow::Computer { computer }, None) => {
+                *computer == app.computer && app.project.is_none()
+            }
             _ => false,
         })
     });
@@ -371,6 +392,14 @@ pub fn step_left(app: &mut App, down: bool, n: usize) {
         (Some(i), false) => i.saturating_sub(n),
     };
     match rows[i].clone() {
+        LeftRow::Computer { computer } => choose(
+            app,
+            BoardChoice {
+                computer,
+                project: None,
+                ticket: None,
+            },
+        ),
         LeftRow::Project { computer, name } => choose(
             app,
             BoardChoice {

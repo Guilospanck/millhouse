@@ -62,9 +62,9 @@ pub(super) fn group_rows(app: &App, s: &Summary, now: OffsetDateTime, w: usize) 
         LinkState::Connecting | LinkState::Idle => theme::WORKING,
         LinkState::Off | LinkState::NotRunning => theme::FAILED,
     };
-    // The computer that holds the selected project: `▸` and its name bold bright; the
-    // others are drawn with a blank in its place and their name in normal text.
-    let holds = s.name == app.computer && app.project.is_some();
+    // The board's computer (it holds the selected project, if any): `▸` and its name bold
+    // bright; the others are drawn with a blank in its place and their name in normal text.
+    let holds = s.name == app.computer;
     let mut rows = vec![
         Row::new(Line::from(vec![
             Span::styled(if holds { "▸ " } else { "  " }, theme::bold(theme::BRIGHT)),
@@ -86,7 +86,9 @@ pub(super) fn group_rows(app: &App, s: &Summary, now: OffsetDateTime, w: usize) 
                 },
             ),
         ]))
-        .hit(Hit::Computer(s.name.clone())),
+        .hit(Hit::Computer(s.name.clone()))
+        // chosen with no project (j/k stops on a computer that has none): the row is selected
+        .selected(holds && app.project.is_none()),
     ];
     if off {
         return rows;
