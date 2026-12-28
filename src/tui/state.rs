@@ -157,6 +157,9 @@ pub struct App {
     pub drag: Option<crate::tui::input::CardDrag>,
     /// The cell the pointer rests on (no button down), for the tip over a cut row.
     pub hover: Option<(u16, u16)>,
+    /// The board shows every project of its computer (its header was chosen), not only
+    /// `project`; `project` then follows the selected card, for the keys that need one.
+    pub whole: bool,
 }
 
 impl Default for App {
@@ -223,6 +226,7 @@ impl Default for App {
             focused: None,
             drag: None,
             hover: None,
+            whole: false,
         }
     }
 }
@@ -595,6 +599,8 @@ impl App {
         self.computer = c.computer.clone();
         self.project = c.project.clone();
         self.ticket = c.ticket.clone();
+        // no project and no ticket: the computer itself, all its projects
+        self.whole = c.project.is_none() && c.ticket.is_none();
         self.chosen = true;
         self.reachable = true;
         self.off = self.is_off(&c.computer);
@@ -667,20 +673,33 @@ impl App {
     /// Lanes of a project: needs you (with blocked), working, queued, in review, backlog, done.
     /// Cards that do not match the search are left out.
     pub fn lanes(&self, project: &str) -> [Vec<&Ticket>; 6] {
-        self.lanes_where(project, |t| self.matches_search(t))
+        self.lanes_where(Some(project), |t| self.matches_search(t))
     }
 
     /// The lanes with every card, whatever the search.
     pub fn all_lanes(&self, project: &str) -> [Vec<&Ticket>; 6] {
-        self.lanes_where(project, |_| true)
+        self.lanes_where(Some(project), |_| true)
     }
 
-    fn lanes_where(&self, project: &str, keep: impl Fn(&Ticket) -> bool) -> [Vec<&Ticket>; 6] {
+    /// The lanes the board shows: every project's when it shows the whole computer, else
+    /// the chosen project's; `None` with neither.
+    pub fn board_lanes(&self) -> Option<[Vec<&Ticket>; 6]> {
+        if self.whole {
+            return Some(self.lanes_where(None, |t| self.matches_search(t)));
+        }
+        self.project.as_deref().map(|p| self.lanes(p))
+    }
+
+    fn lanes_where(
+        &self,
+        project: Option<&str>,
+        keep: impl Fn(&Ticket) -> bool,
+    ) -> [Vec<&Ticket>; 6] {
         let mut l: [Vec<&Ticket>; 6] = Default::default();
         for t in self
             .tickets
             .iter()
-            .filter(|t| t.project.as_deref() == Some(project) && keep(t))
+            .filter(|t| project.is_none_or(|p| t.project.as_deref() == Some(p)) && keep(t))
         {
             let i = match t.status {
                 Status::NeedsYou | Status::Blocked => 0,

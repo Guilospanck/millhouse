@@ -4071,7 +4071,7 @@ async fn capital_j_walks_projects_across_computers() {
 }
 
 #[tokio::test]
-async fn clicking_a_computer_header_selects_its_first_project() {
+async fn clicking_a_computer_header_shows_all_its_projects() {
     let mut f = on_two();
     let mut ui = Ui::default();
     click(
@@ -4081,24 +4081,36 @@ async fn clicking_a_computer_header_selects_its_first_project() {
         Hit::Computer("mini".into()),
         f.now,
     );
-    assert_eq!(
-        f.app.board_request.take(),
-        Some(choice("mini", "api", None))
-    );
-    // the computer already shown keeps its selection
+    assert_eq!(f.app.board_request.take(), Some(whole_of("mini")));
+    // the computer already shown: its whole board, no card selected
     f.app.project = Some("other".into());
+    f.app.ticket = Some("T-9".into());
+    let this = crate::computers::this_computer();
+    click(
+        &mut f.app,
+        &mut f.layout,
+        &mut ui,
+        Hit::Computer(this.into()),
+        f.now,
+    );
+    assert_eq!(f.app.board_request, None);
+    assert!(f.app.whole);
+    assert_eq!(
+        (f.app.project.as_deref(), f.app.ticket.as_deref()),
+        (None, None)
+    );
+    // a card chosen on it keeps the whole board; a second click on the header too
     f.app.ticket = Some("T-9".into());
     click(
         &mut f.app,
         &mut f.layout,
         &mut ui,
-        Hit::Computer(crate::computers::this_computer().into()),
+        Hit::Computer(this.into()),
         f.now,
     );
-    assert_eq!(f.app.board_request, None);
-    assert_eq!(f.app.project.as_deref(), Some("other"));
+    assert!(f.app.whole);
     assert_eq!(f.app.ticket.as_deref(), Some("T-9"));
-    // a project and another computer's agent
+    // a project (the whole board ends) and another computer's agent
     click(
         &mut f.app,
         &mut f.layout,
@@ -4110,6 +4122,14 @@ async fn clicking_a_computer_header_selects_its_first_project() {
         f.app.board_request.take(),
         Some(choice("mini", "ops", None))
     );
+    click(
+        &mut f.app,
+        &mut f.layout,
+        &mut ui,
+        Hit::Project(this.into(), "proj".into()),
+        f.now,
+    );
+    assert!(!f.app.whole);
     f.app.overview[1].agents = vec![asking("api/T-1", "api", "2026-01-01T10:00:00Z")];
     click(
         &mut f.app,
@@ -4125,22 +4145,28 @@ async fn clicking_a_computer_header_selects_its_first_project() {
 }
 
 #[tokio::test]
-async fn the_jump_box_computer_selects_its_first_project() {
+async fn the_jump_box_computer_shows_all_its_projects() {
     let mut f = on_two();
     f.key(KeyCode::Char(':')).await;
     f.type_str("computer mini").await;
     f.key(KeyCode::Enter).await;
-    assert_eq!(
-        f.app.board_request.take(),
-        Some(choice("mini", "api", None))
-    );
-    // the shown computer keeps its project
+    assert_eq!(f.app.board_request.take(), Some(whole_of("mini")));
+    // the shown computer: its whole board
     f.key(KeyCode::Char(':')).await;
     f.type_str(&format!("computer {}", crate::computers::this_computer()))
         .await;
     f.key(KeyCode::Enter).await;
     assert_eq!(f.app.board_request, None);
-    assert_eq!(f.app.project.as_deref(), Some("proj"));
+    assert!(f.app.whole);
+}
+
+/// The choice of computer `c` whole: every project, nothing selected.
+fn whole_of(c: &str) -> crate::tui::state::BoardChoice {
+    crate::tui::state::BoardChoice {
+        computer: c.into(),
+        project: None,
+        ticket: None,
+    }
 }
 
 #[tokio::test]
@@ -5193,4 +5219,31 @@ fn j_k_stops_on_a_computer_with_no_projects_and_on_the_first_project_of_one_with
     super::select::step_left(&mut a, false, 1);
     assert!(a.board_request.is_none());
     assert_eq!(a.project, None);
+}
+
+#[test]
+fn from_the_whole_computer_board_j_goes_to_its_first_project_and_cards_span_projects() {
+    let here = crate::computers::this_computer().to_string();
+    let mut a = App::new();
+    a.computer = here.clone();
+    a.set_projects(vec![json!({"name": "proj"}), json!({"name": "web"})]);
+    let mut t1 = ticket("A-1", "a", Status::Queued);
+    let mut t2 = ticket("B-1", "b", Status::Queued);
+    t1.project = Some("proj".into());
+    t2.project = Some("web".into());
+    a.set_tickets(vec![t1, t2]);
+    a.loaded();
+    a.whole = true;
+    // the board's j/k walk the cards of both projects; the whole board stays
+    super::select::step_card(&mut a, true, 1);
+    assert_eq!(a.ticket.as_deref(), Some("A-1"));
+    super::select::step_card(&mut a, true, 1);
+    assert_eq!(a.ticket.as_deref(), Some("B-1"));
+    assert_eq!(a.project.as_deref(), Some("web"));
+    assert!(a.whole);
+    // the projects part's j: the first project, one project shown again
+    a.ticket = None;
+    super::select::step_left(&mut a, true, 1);
+    assert!(!a.whole);
+    assert_eq!(a.project.as_deref(), Some("proj"));
 }

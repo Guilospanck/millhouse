@@ -87,8 +87,8 @@ pub(super) fn group_rows(app: &App, s: &Summary, now: OffsetDateTime, w: usize) 
             ),
         ]))
         .hit(Hit::Computer(s.name.clone()))
-        // chosen with no project (j/k stops on a computer that has none): the row is selected
-        .selected(holds && app.project.is_none()),
+        // the computer itself chosen (its whole board, or one with no projects): selected
+        .selected(holds && (app.whole || app.project.is_none())),
     ];
     if off {
         return rows;
@@ -108,7 +108,8 @@ fn summary_rows(app: &App, s: &Summary, rows: &mut Vec<Row>, w: usize) {
         rows.push(Row::new(Line::styled("    no projects", theme::faint())));
     }
     for p in &s.projects {
-        let sel = app.computer == s.name && app.project.as_deref() == Some(p.name.as_str());
+        let sel =
+            !app.whole && app.computer == s.name && app.project.as_deref() == Some(p.name.as_str());
         let mut spans = project_spans(&p.name, sel);
         if p.removing {
             spans.push(Span::styled(" removing", theme::faint()));
@@ -299,7 +300,8 @@ fn board_rows(app: &App, computer: &str, rows: &mut Vec<Row>, w: usize) {
             count(Status::Working),
             count(Status::Blocked),
         );
-        let sel = app.project.as_deref() == Some(name.as_str());
+        // the whole computer shown: no project row is the selected one
+        let sel = !app.whole && app.project.as_deref() == Some(name.as_str());
         let mut spans = project_spans(&name, sel);
         let removing = app
             .projects

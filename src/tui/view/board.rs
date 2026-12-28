@@ -66,15 +66,20 @@ const MIN_COL: u16 = 8;
 /// The order lanes get a column as the board widens: done before backlog.
 const LANE_PRIORITY: [usize; 6] = [0, 1, 2, 3, 5, 4];
 
-/// `board · <computer> / <project>` (`board · <computer>` with no project selected): this
-/// computer is `this`. When the width is short the computer part is ellipsized first (down
-/// to 4 cells), then the project's.
+/// `board · <computer> / <project>`; `board · <computer> · all projects` when it shows the
+/// whole computer (`board · <computer>` with no project selected): this computer is `this`.
+/// When the width is short the computer part is ellipsized first (down to 4 cells), then the
+/// project's.
 fn board_title(app: &App, width: u16) -> String {
     let computer = if app.computer == crate::computers::this_computer() {
         "this"
     } else {
         app.computer.as_str()
     };
+    if app.whole {
+        let room = (width as usize).saturating_sub(10 + "board ·  · all projects".chars().count());
+        return format!("board · {} · all projects", truncate(computer, room.max(4)));
+    }
     let Some(p) = app.project.as_deref() else {
         let room = (width as usize).saturating_sub(10 + "board · ".chars().count());
         return format!("board · {}", truncate(computer, room.max(1)));
@@ -143,10 +148,12 @@ pub fn draw(
     if !app.loaded_once {
         return msg(f, vec![Line::styled("loading...", theme::faint())]);
     }
-    let Some(project) = app.project.as_deref() else {
+    let Some(lanes) = app.board_lanes() else {
         return msg(f, vec![Line::styled("no project selected", theme::faint())]);
     };
-    let lanes = app.lanes(project);
+    if app.whole && app.projects.is_empty() {
+        return msg(f, vec![Line::styled("no projects", theme::faint())]);
+    }
     let dragged = dragged(app).map(|(_, t)| t.id.clone());
     let target = drop_colour(app);
 
@@ -339,7 +346,7 @@ fn card(
             .set_symbol("▌")
             .set_style(theme::fg(state_color(t.status)));
         f.render_widget(
-            Paragraph::new(Line::styled(truncate(&name, r.width as usize - 1), style)),
+            Paragraph::new(name_line(app, t, &name, r.width as usize - 1, style)),
             Rect::new(r.x + 1, r.y, r.width - 1, 1),
         );
         if dimmed {
@@ -379,12 +386,16 @@ fn card(
     };
     let mut y = inner.y;
     if size == CardSize::Wide {
-        let (first, rest) = split_title(&name, w);
+        let tag = project_tag(app, t);
+        let tw: usize = tag.iter().map(|s| s.content.chars().count()).sum();
+        let (first, rest) = split_title(&name, w.saturating_sub(tw));
         let lines = [Some(first), rest];
-        for line in lines.into_iter().flatten() {
-            let line = truncate(&line, w);
+        for (k, line) in lines.into_iter().flatten().enumerate() {
+            let mut spans = if k == 0 { tag.clone() } else { vec![] };
+            let room = if k == 0 { w.saturating_sub(tw) } else { w };
+            spans.push(Span::styled(truncate(&line, room), name_style));
             f.render_widget(
-                Paragraph::new(Line::styled(line, name_style)),
+                Paragraph::new(Line::from(spans)),
                 Rect::new(inner.x, y, inner.width, 1),
             );
             y += 1;
@@ -392,7 +403,7 @@ fn card(
         y = inner.y + 2;
     } else {
         f.render_widget(
-            Paragraph::new(Line::styled(truncate(&name, w), name_style)),
+            Paragraph::new(name_line(app, t, &name, w, name_style)),
             Rect::new(inner.x, y, inner.width, 1),
         );
         y += 1;
@@ -412,6 +423,33 @@ fn card(
         f.buffer_mut().set_style(r, theme::faint());
     }
     hits.push(r, Hit::Ticket(t.id.clone()));
+}
+
+/// The tile of a card's project (its letter on the project's colour, as in the projects part)
+/// when the board shows every project of its computer; nothing otherwise.
+fn project_tag(app: &App, t: &Ticket) -> Vec<Span<'static>> {
+    let Some(p) = t.project.as_deref().filter(|_| app.whole) else {
+        return vec![];
+    };
+    let letter = p.chars().next().unwrap_or('?').to_uppercase().to_string();
+    let tile = ratatui::style::Style::default()
+        .fg(theme::paint(theme::BG))
+        .bg(theme::tile_color(p));
+    vec![Span::styled(letter, tile), Span::raw(" ")]
+}
+
+/// A card's name in `w` cells, after its project's tile when the board shows every project.
+fn name_line(
+    app: &App,
+    t: &Ticket,
+    name: &str,
+    w: usize,
+    style: ratatui::style::Style,
+) -> Line<'static> {
+    let mut spans = project_tag(app, t);
+    let tw: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+    spans.push(Span::styled(truncate(name, w.saturating_sub(tw)), style));
+    Line::from(spans)
 }
 
 /// The title cut into a first line of at most `w` cells and the rest, if any.

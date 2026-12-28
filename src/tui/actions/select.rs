@@ -71,7 +71,7 @@ pub fn follow_working(app: &mut App) {
 /// At the start nothing is chosen: pick the first project and follow its first working
 /// ticket (else the first working ticket anywhere).
 pub fn initial_selection(app: &mut App) {
-    if app.project.is_some() || app.ticket.is_some() {
+    if app.whole || app.project.is_some() || app.ticket.is_some() {
         return;
     }
     let Some(p) = project_names(app).into_iter().next() else {
@@ -97,29 +97,42 @@ fn first_card(app: &App, project: &str) -> Option<String> {
         .find_map(|l| l.first().map(|t| t.id.clone()))
 }
 
-/// The selected card as (lane, index in lane), when it is in the current project.
+/// The first card the board shows.
+fn first_board_card(app: &App) -> Option<String> {
+    app.board_lanes()?
+        .iter()
+        .find_map(|l| l.first().map(|t| t.id.clone()))
+}
+
+/// The selected card as (lane, index in lane), when the board shows it.
 fn position(app: &App) -> Option<(usize, usize)> {
-    let (p, id) = (app.project.as_deref()?, app.ticket.as_deref()?);
-    app.lanes(p)
+    let id = app.ticket.as_deref()?;
+    app.board_lanes()?
         .iter()
         .enumerate()
         .find_map(|(i, l)| l.iter().position(|t| t.id == id).map(|k| (i, k)))
 }
 
-fn ensure_project(app: &mut App) -> Option<String> {
-    if app.project.is_none() {
+/// Whether the board shows something; with nothing chosen, the first project.
+fn ensure_project(app: &mut App) -> bool {
+    if !app.whole && app.project.is_none() {
         app.project = project_names(app).into_iter().next();
     }
-    app.project.clone()
+    app.whole || app.project.is_some()
 }
 
 /// `j/k`: the card above or below in its lane.
 pub fn step_card(app: &mut App, down: bool, n: usize) {
-    let Some(p) = ensure_project(app) else { return };
+    if !ensure_project(app) {
+        return;
+    }
     let id = match position(app) {
-        None => first_card(app, &p),
+        None => first_board_card(app),
         Some((lane, k)) => {
-            let l = &app.lanes(&p)[lane];
+            let Some(lanes) = app.board_lanes() else {
+                return;
+            };
+            let l = &lanes[lane];
             let k = if down {
                 (k + n).min(l.len() - 1)
             } else {
@@ -135,14 +148,18 @@ pub fn step_card(app: &mut App, down: bool, n: usize) {
 
 /// `h/l`: the nearest lane with cards on that side, at the same height when it can.
 pub fn step_lane(app: &mut App, dir: Dir) {
-    let Some(p) = ensure_project(app) else { return };
+    if !ensure_project(app) {
+        return;
+    }
     let Some((lane, k)) = position(app) else {
-        if let Some(id) = first_card(app, &p) {
+        if let Some(id) = first_board_card(app) {
             select_ticket(app, &id);
         }
         return;
     };
-    let lanes = app.lanes(&p);
+    let Some(lanes) = app.board_lanes() else {
+        return;
+    };
     let order: Vec<usize> = match dir {
         Dir::Left => (0..lane).rev().collect(),
         _ => (lane + 1..6).collect(),
@@ -163,6 +180,8 @@ pub fn choose(app: &mut App, c: BoardChoice) {
         return;
     }
     app.board_request = None;
+    // no project and no ticket: the computer itself, all its projects
+    app.whole = c.project.is_none() && c.ticket.is_none();
     match (c.ticket, c.project) {
         (Some(id), _) => select_ticket(app, &id),
         (None, Some(p)) => {
@@ -171,7 +190,7 @@ pub fn choose(app: &mut App, c: BoardChoice) {
             app.details_scroll = 0;
             app.agent_sel = None;
         }
-        // the computer alone (it has no projects): nothing of it is selected
+        // the computer itself: every project, no card selected
         (None, None) => {
             app.project = None;
             app.ticket = None;
@@ -181,15 +200,21 @@ pub fn choose(app: &mut App, c: BoardChoice) {
     }
 }
 
-/// Show computer `name`: its first project, unless it is the board's computer with a project
-/// already chosen (the selection stays).
+/// Show computer `name` whole: the board shows every project of it. Already shown whole,
+/// the selection stays.
 pub fn choose_computer(app: &mut App, name: &str) {
-    if name == app.computer && app.project.is_some() {
+    if name == app.computer && app.whole {
         app.board_request = None;
         return;
     }
-    let c = app.first_project_of(name);
-    choose(app, c);
+    choose(
+        app,
+        BoardChoice {
+            computer: name.to_string(),
+            project: None,
+            ticket: None,
+        },
+    );
 }
 
 /// The choice of ticket `ticket` of computer `computer`, in the project the overview lists
@@ -376,8 +401,9 @@ pub fn step_left(app: &mut App, down: bool, n: usize) {
                 },
                 Some(t),
             ) => *computer == app.computer && ticket == t && *key == app.agent,
+            // on the whole board `project` only follows the card: no project row is current
             (LeftRow::Project { computer, name }, None) => {
-                *computer == app.computer && app.project.as_ref() == Some(name)
+                !app.whole && *computer == app.computer && app.project.as_ref() == Some(name)
             }
             (LeftRow::Computer { computer }, None) => {
                 *computer == app.computer && app.project.is_none()
@@ -385,11 +411,25 @@ pub fn step_left(app: &mut App, down: bool, n: usize) {
             _ => false,
         })
     });
-    let i = match (cur, down) {
-        (None, true) => 0,
-        (None, false) => rows.len() - 1,
-        (Some(i), true) => (i + n).min(rows.len() - 1),
-        (Some(i), false) => i.saturating_sub(n),
+    // the whole computer shown (its header chosen): `j` goes to its first row, `k` to the
+    // row above it
+    let (whole, shown) = match &app.board_request {
+        Some(c) => (
+            c.project.is_none() && c.ticket.is_none(),
+            c.computer.as_str(),
+        ),
+        None => (app.whole, app.computer.as_str()),
+    };
+    let start = rows.iter().position(|r| left_row_computer(r) == shown);
+    let i = match (cur, down, whole, start) {
+        (None, true, true, Some(s)) => s,
+        (None, false, true, Some(s)) => s.saturating_sub(1),
+        (cur, down, _, _) => match (cur, down) {
+            (None, true) => 0,
+            (None, false) => rows.len() - 1,
+            (Some(i), true) => (i + n).min(rows.len() - 1),
+            (Some(i), false) => i.saturating_sub(n),
+        },
     };
     match rows[i].clone() {
         LeftRow::Computer { computer } => choose(
@@ -419,6 +459,15 @@ pub fn step_left(app: &mut App, down: bool, n: usize) {
                 app.agent = key;
             }
         }
+    }
+}
+
+/// The computer a row of the left part belongs to.
+fn left_row_computer(r: &LeftRow) -> &str {
+    match r {
+        LeftRow::Computer { computer }
+        | LeftRow::Project { computer, .. }
+        | LeftRow::Agent { computer, .. } => computer,
     }
 }
 

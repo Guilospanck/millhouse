@@ -2496,12 +2496,9 @@ fn click(app: &mut App, layout: &mut Layout, ui: &mut Ui, h: Hit, now: Instant) 
         }
         Hit::Lane(i) => {
             layout.focus = Part::Board;
-            if let Some(p) = app.project.clone()
-                && let Some(id) = app
-                    .lanes(&p)
-                    .get(i)
-                    .and_then(|l| l.first())
-                    .map(|t| t.id.clone())
+            if let Some(id) = app
+                .board_lanes()
+                .and_then(|l| l.get(i).and_then(|l| l.first()).map(|t| t.id.clone()))
             {
                 select_ticket(app, &id);
             }

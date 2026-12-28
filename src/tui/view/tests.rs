@@ -3908,3 +3908,31 @@ fn a_project_row_shows_its_context_in_its_colour_and_drops_it_when_narrow() {
     b.overview[1].projects[0].context = Some("personal".into());
     assert!(left_texts(&b).iter().any(|l| l.contains("api personal")));
 }
+
+#[test]
+fn the_whole_computer_board_shows_every_project_with_its_tile() {
+    let mut a = app(vec![
+        ticket("A-1", Status::Working),
+        ticket("B-1", Status::Queued),
+    ]);
+    a.set_projects(vec![json!({"name": "proj"}), json!({"name": "web"})]);
+    a.tickets[1].project = Some("web".into());
+    a.tickets[1].title = Some("web card".into());
+    a.tickets[0].title = Some("proj card".into());
+    let (b, _) = render(&a, &Layout::default(), 160, 30);
+    assert!(!body(&b).contains("web card"), "one project: {}", body(&b));
+    a.whole = true;
+    a.project = None;
+    let (b, hits) = render(&a, &Layout::default(), 160, 30);
+    let text = body(&b);
+    assert!(text.contains("board · this · all projects"), "{text}");
+    assert!(
+        text.contains("P proj card") && text.contains("W web card"),
+        "{text}"
+    );
+    assert!(hits.area_of(&Hit::Ticket("B-1".into())).is_some());
+    // the computer's header is the selected row, no project row is
+    let rows = super::left::tree_rows(&a, 40);
+    assert!(rows[0].style.is_some());
+    assert!(rows.iter().skip(1).all(|r| r.style.is_none()));
+}
