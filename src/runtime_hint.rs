@@ -196,11 +196,44 @@ pub fn generic_start(os: &str) -> String {
 }
 
 /// `text` with the start hint after it when it is a runtime-not-running error; else as it was.
+/// When Docker is down because `DOCKER_HOST` names a socket that is not there, it says that
+/// instead: starting Docker would not help.
 pub fn annotate(text: String, os: &str) -> String {
     match runtime_down(&text) {
+        Some(Runtime::Docker) if let Some(fix) = stray_docker_host() => format!("{text}\n{fix}"),
         Some(rt) => format!("{text}\n{}", start_hint(rt, os)),
         None => text,
     }
+}
+
+/// What is wrong when `DOCKER_HOST` (as this process got it) names a unix socket that is not
+/// there: every `docker` command then fails although the system's Docker may be running.
+fn stray_docker_host() -> Option<String> {
+    let v = std::env::var("DOCKER_HOST").ok();
+    docker_host_problem(v.as_deref(), &|p| p.exists())
+}
+
+/// [`stray_docker_host`] for a given `DOCKER_HOST` value and file test.
+pub fn docker_host_problem(
+    value: Option<&str>,
+    exists: &dyn Fn(&std::path::Path) -> bool,
+) -> Option<String> {
+    let value = value?.trim();
+    let path = value.strip_prefix("unix://")?;
+    if path.is_empty() || exists(std::path::Path::new(path)) {
+        return None;
+    }
+    let system = std::path::Path::new("/var/run/docker.sock");
+    let also = if exists(system) {
+        " (the system's Docker listens on /var/run/docker.sock)"
+    } else {
+        ""
+    };
+    Some(format!(
+        "DOCKER_HOST is set to {value}, but nothing is there{also}\n\
+         fix it: remove `export DOCKER_HOST=...` from your shell's startup file (or start the \
+         Docker it names), open a new terminal, then restart the millhouse server"
+    ))
 }
 
 /// What the runtime does now, from `osh doctor`.
@@ -259,6 +292,9 @@ pub fn info_line(s: &RuntimeState) -> String {
 
 /// The advice the toolchains box shows when a toolchain needs an image and no runtime answers.
 pub fn image_note(os: &str) -> String {
+    if let Some(fix) = stray_docker_host() {
+        return format!("image builds need Docker or Podman; Docker does not answer here\n{fix}");
+    }
     format!(
         "image builds need Docker or Podman running on this computer; it is not running\n{}",
         generic_start(os)
@@ -489,6 +525,33 @@ mod tests {
         );
         assert_eq!(parse_doctor("ok openshell\n"), RuntimeState::Unknown);
         assert_eq!(parse_doctor(""), RuntimeState::Unknown);
+    }
+
+    #[test]
+    fn a_docker_host_naming_a_missing_socket_is_named_not_docker_not_running() {
+        let lenovo = |p: &std::path::Path| p == std::path::Path::new("/var/run/docker.sock");
+        let fix =
+            docker_host_problem(Some("unix:///run/user/1000/docker.sock"), &lenovo).expect("named");
+        assert!(
+            fix.starts_with(
+                "DOCKER_HOST is set to unix:///run/user/1000/docker.sock, but nothing is there (the system's Docker listens on /var/run/docker.sock)\n"
+            ),
+            "{fix}"
+        );
+        assert!(fix.contains("restart the millhouse server"));
+        // a socket that is there, a TCP address, or no value: nothing to say
+        assert_eq!(
+            docker_host_problem(Some("unix:///var/run/docker.sock"), &lenovo),
+            None
+        );
+        assert_eq!(
+            docker_host_problem(Some("tcp://10.0.0.2:2375"), &lenovo),
+            None
+        );
+        assert_eq!(docker_host_problem(None, &lenovo), None);
+        // nothing at the system socket either: no pointer to it
+        let fix = docker_host_problem(Some("unix:///tmp/x.sock"), &|_| false).unwrap();
+        assert!(!fix.contains("/var/run/docker.sock"), "{fix}");
     }
 
     #[test]
