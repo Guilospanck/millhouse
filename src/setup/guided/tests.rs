@@ -166,6 +166,8 @@ fn rig(home: &Path, options: Value) -> Rig {
         },
         osh_install: stand_in("install osh"),
         claude_install: stand_in("install claude"),
+        voice_setup: stand_in("set voice up"),
+        voice_missing: Box::new(|| vec!["the speech model".into()]),
         ports: Box::new(crate::port_holder::FreePorts),
         osh_upgrade: Box::new(|_| crate::setup::install::OshUpgrade {
             command: stand_in("upgrade osh"),
@@ -493,6 +495,20 @@ fn walk(p: &Path) -> Vec<PathBuf> {
     }
     v.sort();
     v
+}
+
+#[tokio::test]
+async fn voice_control_is_done_when_nothing_is_missing() {
+    let d = tempfile::tempdir().unwrap();
+    let mut r = rig(d.path(), json!({}));
+    let want = Outcome::NeedsYou(NeedsYou::SetUpVoice {
+        missing: vec!["the speech model".into()],
+        with: "set voice up".into(),
+    });
+    assert_eq!(verify(&r.env, StepId::Voice).await.outcome, want);
+    assert_eq!(act(&r.env, StepId::Voice).await.outcome, want);
+    r.env.voice_missing = Box::new(Vec::new);
+    assert_eq!(act(&r.env, StepId::Voice).await.outcome, PASSED);
 }
 
 #[tokio::test]

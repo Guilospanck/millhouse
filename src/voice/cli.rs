@@ -4,6 +4,8 @@ use super::record::{self, Heard};
 use super::settings::{Listen, Settings, Speech, WHISPER_DIR, model_path, whisper};
 use super::steps::Step;
 use crate::programs::Places;
+use crate::setup::install::{self, Installer, LinuxPackage, PaneCommand};
+use crate::setup_state::{self, StepId, StepResult};
 use crate::tui::actions::{Ui, clean};
 use crate::tui::layout::Layout;
 use crate::tui::run::{connect, load_board};
@@ -69,12 +71,140 @@ fn fail(m: impl std::fmt::Display) -> io::Result<ExitCode> {
     Ok(ExitCode::FAILURE)
 }
 
+/// The system packages voice control lacks here (Linux).
+fn packages(home: &Path) -> Vec<LinuxPackage> {
+    let mut v = vec![];
+    if cfg!(target_os = "macos") {
+        return v;
+    }
+    if no_recorder().is_some() {
+        v.push(LinuxPackage::Recorder);
+    }
+    // only whisper.cpp's own build needs it: an installed one came with what it needs
+    let own = home.join("voice").join(WHISPER_DIR);
+    if whisper(home).is_none_or(|p| p.starts_with(&own)) && !has_gomp() {
+        v.push(LinuxPackage::Gomp);
+    }
+    v
+}
+
+/// `libgomp.so.1` is where the loader looks.
+fn has_gomp() -> bool {
+    let arch = std::env::consts::ARCH;
+    [
+        "/usr/lib".to_string(),
+        "/usr/lib64".into(),
+        "/lib64".into(),
+        format!("/usr/lib/{arch}-linux-gnu"),
+        format!("/lib/{arch}-linux-gnu"),
+    ]
+    .iter()
+    .any(|d| Path::new(d).join("libgomp.so.1").exists())
+}
+
+fn packages_install(want: &[LinuxPackage]) -> Option<PaneCommand> {
+    // SAFETY: only reads this process's user id.
+    let root = unsafe { libc::geteuid() } == 0;
+    install::linux_packages(want, root, |p| Places::real().find(Path::new(p)))
+}
+
+/// What `millhouse voice setup` would get, each as the owner reads it; empty when voice
+/// control is ready. Runs nothing.
+pub fn missing(home: &Path) -> Vec<String> {
+    let places = Places::real();
+    let mac = cfg!(target_os = "macos");
+    let mut v = vec![];
+    let want = packages(home);
+    if !want.is_empty() {
+        let what: Vec<&str> = want
+            .iter()
+            .map(|p| match p {
+                LinuxPackage::Recorder => "a recording program",
+                LinuxPackage::Gomp => "the library libgomp",
+            })
+            .collect();
+        v.push(match packages_install(&want) {
+            Some(c) => format!("{} ({})", what.join(" and "), c.shown),
+            None => what.join(" and "),
+        });
+    }
+    if places.find(Path::new("claude")).is_none() {
+        v.push("Claude Code, which understands what you say".into());
+    }
+    if whisper(home).is_none() {
+        v.push(if !mac {
+            "whisper.cpp, which turns speech into text (from github.com)".into()
+        } else if places.find(Path::new("brew")).is_some() {
+            "whisper.cpp, which turns speech into text (brew install whisper.cpp)".into()
+        } else {
+            "whisper.cpp, which turns speech into text; it needs Homebrew (https://brew.sh), which this Mac does not have".into()
+        });
+    }
+    let speech = Settings::load(home).unwrap_or_default().speech_model;
+    if !model_path(home, speech).is_file() {
+        v.push(format!(
+            "a speech model ({} MB, from huggingface.co)",
+            model_sum(speech).0 / 1_000_000
+        ));
+    }
+    v
+}
+
 /// Install what voice control needs. `ask` says yes or no to a question.
 pub async fn setup(home: &Path, ask: impl Fn(&str) -> bool) -> io::Result<ExitCode> {
     let mac = cfg!(target_os = "macos");
     let places = Places::real();
-    if places.find(Path::new("claude")).is_none() {
-        return fail("claude was not found; run millhouse setup first");
+    let _lock = match only_one(home) {
+        Ok(l) => l,
+        Err(e) => return fail(e),
+    };
+    // first, while the owner is there to type the password
+    let want = packages(home);
+    if !want.is_empty() {
+        let Some(c) = packages_install(&want) else {
+            return fail(format!(
+                "no package manager found that millhouse knows; install {}, then run this again",
+                want.iter()
+                    .map(|p| match p {
+                        LinuxPackage::Recorder => record::INSTALL,
+                        LinuxPackage::Gomp => "libgomp",
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" and ")
+            ));
+        };
+        if !ask(&format!("Install what Linux needs for it ({})?", c.shown)) {
+            return fail(format!("it is needed: {}", c.shown));
+        }
+        println!("running: {}", c.shown);
+        let ended = install::RealInstaller.run(&c);
+        if !packages(home).is_empty() {
+            let why = match ended {
+                Err(e) => e.to_string(),
+                Ok(Some(n)) => format!("it ended with {n}"),
+                Ok(None) => "it was stopped".into(),
+            };
+            return fail(format!(
+                "that did not work ({why}); run it yourself: {}",
+                c.shown
+            ));
+        }
+    }
+    let claude = || places.find(Path::new("claude")).is_some();
+    let new_claude = !claude();
+    if new_claude {
+        let c = install::claude_install();
+        if !ask(&format!(
+            "Install Claude Code, which understands what you say ({})?",
+            c.shown
+        )) {
+            return fail("Claude Code is needed");
+        }
+        println!("running: {}", c.shown);
+        let ended = install::RealInstaller.run(&c);
+        if !claude() {
+            return fail(format!("Claude Code was not installed ({ended:?})"));
+        }
     }
     if whisper(home).is_none() && !mac {
         let arch = std::env::consts::ARCH;
@@ -91,6 +221,7 @@ pub async fn setup(home: &Path, ask: impl Fn(&str) -> bool) -> io::Result<ExitCo
         )) {
             return fail("whisper.cpp is needed");
         }
+        println!("downloading whisper.cpp");
         let url = format!("{WHISPER_URL}{file}");
         if let Err(e) = download_whisper(&url, &to, *bytes, &sha.concat()).await {
             return fail(e);
@@ -99,7 +230,7 @@ pub async fn setup(home: &Path, ask: impl Fn(&str) -> bool) -> io::Result<ExitCo
     if whisper(home).is_none() {
         let Some(brew) = places.find(Path::new("brew")) else {
             return fail(
-                "whisper-cli was not found; install whisper.cpp (Homebrew: brew install whisper.cpp)",
+                "whisper.cpp is installed with Homebrew, which was not found: get it from https://brew.sh, then run this again",
             );
         };
         if !ask(
@@ -111,14 +242,16 @@ pub async fn setup(home: &Path, ask: impl Fn(&str) -> bool) -> io::Result<ExitCo
             .args(["install", "whisper.cpp"])
             .status()
             .await?;
-        if !done.success() {
+        if !done.success() || whisper(home).is_none() {
             return fail(format!("brew install whisper.cpp failed ({done})"));
         }
     }
-    println!("whisper.cpp: ready");
-    if let Some(why) = no_recorder() {
-        return fail(why);
+    if let Some(p) = whisper(home)
+        && let Err(e) = starts(&p).await
+    {
+        return fail(format!("{} does not start: {e}", p.display()));
     }
+    println!("whisper.cpp: ready");
     let s = match Settings::load(home) {
         Ok(s) => s,
         Err(e) => return fail(e),
@@ -136,6 +269,7 @@ pub async fn setup(home: &Path, ask: impl Fn(&str) -> bool) -> io::Result<ExitCo
         if !ask(&q) {
             return fail("the speech model is needed");
         }
+        println!("downloading the speech model");
         let url = format!("{MODEL_URL}{}", s.speech_model.file());
         if let Err(e) = download(&url, &model, bytes, &sha.concat()).await {
             return fail(e);
@@ -164,7 +298,51 @@ pub async fn setup(home: &Path, ask: impl Fn(&str) -> bool) -> io::Result<ExitCo
         },
         home.join(super::settings::FILE).display()
     );
+    if new_claude {
+        println!("\nClaude Code is new here: run claude once and log in.");
+    }
+    // the guided setup does not offer it any more
+    let done = StepResult::Passed {
+        at: time::OffsetDateTime::now_utc(),
+    };
+    if let Err(e) = setup_state::record(home, StepId::Voice, Some(done)) {
+        eprintln!("millhouse voice: could not save the setup state: {e}");
+    }
     Ok(ExitCode::SUCCESS)
+}
+
+/// One setup at a time; what a killed one had half downloaded goes.
+fn only_one(home: &Path) -> Result<std::fs::File, String> {
+    let dir = home.join("voice");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let lock = std::fs::File::create(dir.join("setup.lock")).map_err(|e| e.to_string())?;
+    lock.try_lock()
+        .map_err(|_| "another voice setup is running".to_string())?;
+    for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        if e.file_name().to_string_lossy().starts_with(".tmp") {
+            let p = e.path();
+            let _ = std::fs::remove_file(&p).or_else(|_| std::fs::remove_dir_all(&p));
+        }
+    }
+    Ok(lock)
+}
+
+/// A program that lacks a library says so only when it is run.
+async fn starts(whisper: &Path) -> Result<(), String> {
+    let run = tokio::process::Command::new(whisper)
+        .arg("--help")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let o = tokio::time::timeout(Duration::from_secs(30), run)
+        .await
+        .map_err(|_| "no answer".to_string())?
+        .map_err(|e| e.to_string())?;
+    if o.status.success() {
+        return Ok(());
+    }
+    let said = String::from_utf8_lossy(&o.stderr);
+    Err(clean(said.lines().next().unwrap_or("it failed")))
 }
 
 /// Why there is nothing to record with.
@@ -410,6 +588,27 @@ fn print_steps(steps: &[Step]) {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn one_setup_at_a_time_and_half_downloads_go() {
+        let d = tempfile::tempdir().unwrap();
+        let v = d.path().join("voice");
+        std::fs::create_dir_all(v.join(".tmpdir/out")).unwrap();
+        for f in [".tmpAbc", "ggml-small.bin"] {
+            std::fs::write(v.join(f), "x").unwrap();
+        }
+        let first = only_one(d.path()).unwrap();
+        assert!(!v.join(".tmpAbc").exists() && !v.join(".tmpdir").exists());
+        assert!(v.join("ggml-small.bin").exists());
+        assert!(only_one(d.path()).is_err());
+        drop(first);
+        // a program another test starts at this moment holds a copy until its `exec`
+        let began = std::time::Instant::now();
+        while only_one(d.path()).is_err() {
+            assert!(began.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 
     async fn serve(body: &'static [u8]) -> String {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -141,6 +141,14 @@ fn rig(home: &Path, body: &str) -> Rig {
         },
         osh_install: shell_cmd("echo installing osh; exit 0"),
         claude_install: shell_cmd("echo installing claude; exit 0"),
+        voice_setup: shell_cmd(&format!("touch '{}'", home.join("voice-there").display())),
+        voice_missing: {
+            let there = home.join("voice-there");
+            Box::new(move || match there.exists() {
+                true => vec![],
+                false => vec!["the speech model".into()],
+            })
+        },
         ports: Box::new(crate::port_holder::FreePorts),
         osh_upgrade: Box::new(|_| crate::setup::install::OshUpgrade {
             command: shell_cmd("echo upgrading osh; exit 0"),
@@ -300,6 +308,9 @@ async fn drive_walks_a_fresh_mac_to_done() {
             tx.send(press(KeyCode::Enter)).await.unwrap();
             assert_eq!(idle(&mut irx).await, Row::Step(StepId::ConnectClaude));
             tx.send(press(KeyCode::Enter)).await.unwrap();
+            // voice control says what it lacks by itself; y gets it
+            assert_eq!(idle(&mut irx).await, Row::Step(StepId::Voice));
+            tx.send(press(KeyCode::Char('y'))).await.unwrap();
             assert_eq!(idle(&mut irx).await, Row::Done);
             tx.send(press(KeyCode::Enter)).await.unwrap();
         };

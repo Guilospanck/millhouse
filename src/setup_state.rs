@@ -25,6 +25,8 @@ pub enum StepId {
     ClaudeAgents,
     MillhouseServer,
     ConnectClaude,
+    /// Talking to the terminal app.
+    Voice,
 }
 
 impl StepId {
@@ -36,7 +38,8 @@ impl StepId {
         StepId::ClaudeAgents,
         StepId::MillhouseServer,
     ];
-    pub const ALL: [StepId; 7] = [
+    pub const OPTIONAL: [StepId; 2] = [StepId::ConnectClaude, StepId::Voice];
+    pub const ALL: [StepId; 8] = [
         StepId::OshSandboxes,
         StepId::OshMcp,
         StepId::Attachments,
@@ -44,6 +47,7 @@ impl StepId {
         StepId::ClaudeAgents,
         StepId::MillhouseServer,
         StepId::ConnectClaude,
+        StepId::Voice,
     ];
 
     pub fn name(self) -> &'static str {
@@ -55,14 +59,15 @@ impl StepId {
             StepId::ClaudeAgents => "Claude for agents",
             StepId::MillhouseServer => "millhouse server",
             StepId::ConnectClaude => "connect your Claude",
+            StepId::Voice => "voice control",
         }
     }
 
     pub fn required(self) -> bool {
-        self != StepId::ConnectClaude
+        !Self::OPTIONAL.contains(&self)
     }
 
-    /// 1 to 6 for the required steps, `None` for the optional one.
+    /// 1 to 6 for the required steps, `None` for the optional ones.
     pub fn number(self) -> Option<usize> {
         Self::REQUIRED
             .iter()

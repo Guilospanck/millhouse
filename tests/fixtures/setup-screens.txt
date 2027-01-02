@@ -3,21 +3,21 @@
 │required                        ││                                                                                    │
 │> · osh sandboxes               ││  millhouse hands each ticket to a Claude agent inside an osh sandbox.              │
 │  · osh MCP server              ││  Before the board opens, six things must be ready. Setup does each one in turn     │
-│  · attachments folder          ││  and asks before it changes anything; one more step is optional.                   │
+│  · attachments folder          ││  and asks before it changes anything; two more steps are optional.                 │
 │  · Claude Code                 ││                                                                                    │
 │  · Claude for agents           ││  1  osh sandboxes         install osh if missing, then osh setup                   │
 │  · millhouse server            ││  2  osh MCP server        osh mcp start, then save its token                       │
 │                                ││  3  attachments folder    let osh share ~/.millhouse/shares                        │
 │optional                        ││  4  Claude Code           install it if missing                                    │
 │  · connect your Claude         ││  5  Claude for agents     run claude setup-token, paste its token                  │
-│                                ││  6  millhouse server      millhouse serve --detach (port 7878)                     │
+│  · voice control               ││  6  millhouse server      millhouse serve --detach (port 7878)                     │
 │                                ││                                                                                    │
 │                                ││  +  connect your Claude   optional: millhouse mcp add                              │
+│                                ││  +  voice control         optional: talk to the board                              │
 │                                ││                                                                                    │
 │                                ││  No project is made here: you create one on the board when setup is done.          │
 │                                ││                                                                                    │
 │                                ││  press enter to start with osh sandboxes                                           │
-│                                ││                                                                                    │
 │                                ││                                                                                    │
 │                                ││                                                                                    │
 │                                ││                                                                                    │
@@ -45,7 +45,7 @@
 │                                ││ │ MISSING  openshell  (osh setup installs it)                                    │ │
 │optional                        ││ │ MISSING  container runtime                                                     │ │
 │  · connect your Claude         ││ │ ok       ssh                                                                   │ │
-│                                ││ │ ok       tmux                                                                  │ │
+│  · voice control               ││ │ ok       tmux                                                                  │ │
 │                                ││ │                                                                                │ │
 │                                ││ │ Install OpenShell now? [y/N] y                                                 │ │
 │                                ││ │ ==> Installing openshell                                                       │ │
@@ -80,7 +80,7 @@ keys go to osh setup  0 of 6 required done  this Mac                            
 │                                ││  4  paste it below                                                                 │
 │optional                        ││                                                                                    │
 │  · connect your Claude         ││  token  ••••••••••••••••••••••••▏                                                  │
-│                                ││  paste only (typing is off) · backspace clears · enter stores · esc back           │
+│  · voice control               ││  paste only (typing is off) · backspace clears · enter stores · esc back           │
 │                                ││                                                                                    │
 │                                ││  millhouse first checks the token with claude -p on this computer (handed over on  │
 │                                ││  a pipe, never in its arguments or environment, with a private empty home), then   │
@@ -115,7 +115,7 @@ keys go to osh setup  0 of 6 required done  this Mac                            
 │                                ││  claude ● not registered                                                           │
 │optional                        ││                                                                                    │
 │> ◉ connect your Claude         ││  enter connect now   s skip, do it later                                           │
-│                                ││                                                                                    │
+│  · voice control               ││                                                                                    │
 │                                ││  Later: M opens the MCP panel on the board, where r registers; or run millhouse    │
 │                                ││  mcp add in a terminal.                                                            │
 │                                ││                                                                                    │
@@ -150,7 +150,7 @@ keys go to osh setup  0 of 6 required done  this Mac                            
 │                                ││    osh mcp status    MCP server: off                                               │
 │optional                        ││    osh mcp start --yes                                                             │
 │  · connect your Claude         ││    osh mcp status    MCP server: off                                               │
-│                                ││                                                                                    │
+│  · voice control               ││                                                                                    │
 │                                ││  Often the container runtime is not up yet, or another osh MCP server holds port   │
 │                                ││  17800. You can check with osh mcp status in another terminal.                     │
 │                                ││                                                                                    │
@@ -184,9 +184,9 @@ keys go to osh setup  0 of 6 required done  this Mac                            
 │  ✓ millhouse server            ││    Q   queue it: an agent picks it up                                              │
 │                                ││                                                                                    │
 │optional                        ││  skipped  connect your Claude · M then r on the board, any time                    │
-│> – connect your Claude         ││                                                                                    │
+│  – connect your Claude         ││  skipped  voice control · millhouse voice setup, any time                          │
+│> – voice control               ││                                                                                    │
 │                                ││  press enter to open the board                                                     │
-│                                ││                                                                                    │
 │                                ││                                                                                    │
 │                                ││                                                                                    │
 │                                ││                                                                                    │

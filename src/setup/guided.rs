@@ -6,7 +6,9 @@
 //! `osh mcp token` prints never reaches a note. The Claude token goes to osh on stdin only,
 //! and any osh error after it is redacted before it is kept.
 
-use super::install::{OshUpgrade, PaneCommand, claude_install, osh_install_here, osh_upgrade_here};
+use super::install::{
+    OshUpgrade, PaneCommand, claude_install, osh_install_here, osh_upgrade_here, voice_setup,
+};
 use super::osh_version::{OshAge, osh_age, unknown_note};
 use super::{
     Check, CheckState, OptionsSource, Output, RealOptions, RealProbe, ServerProbe, SetupOpts,
@@ -256,6 +258,9 @@ pub struct GuidedEnv<O> {
     /// What the pane runs to install osh, and Claude Code.
     pub osh_install: PaneCommand,
     pub claude_install: PaneCommand,
+    /// What the pane runs to set voice control up, and what of it is missing now.
+    pub voice_setup: PaneCommand,
+    pub voice_missing: Box<dyn Fn() -> Vec<String> + Send + Sync>,
     /// How an osh that is too old is upgraded (given the osh in use).
     pub osh_upgrade: Box<dyn Fn(&Path) -> OshUpgrade + Send + Sync>,
     /// Who holds the server's port.
@@ -314,6 +319,11 @@ impl GuidedEnv<RealOptions> {
             }),
             osh_install: osh_install_here(&places),
             claude_install: claude_install(),
+            voice_setup: voice_setup(),
+            voice_missing: {
+                let home = home.to_path_buf();
+                Box::new(move || crate::voice::cli::missing(&home))
+            },
             ports: Box::new(port_holder::RealPorts::new(home)),
             osh_upgrade: {
                 let places = places.clone();
@@ -356,6 +366,11 @@ pub enum NeedsYou {
     },
     NotConnected {
         why: Option<String>,
+    },
+    /// Voice control lacks `missing`; `with` is what the setup runs to get it.
+    SetUpVoice {
+        missing: Vec<String>,
+        with: String,
     },
     /// An older millhouse server still holds the port (its lock file may be gone): `y`
     /// stops it, when its pid is known, and starts the new one.
@@ -530,6 +545,7 @@ pub async fn verify<O: OptionsSource>(env: &GuidedEnv<O>, step: StepId) -> Repor
             Ok(false) => Outcome::NeedsYou(NeedsYou::NotConnected { why: None }),
             Err(e) => Outcome::NeedsYou(NeedsYou::NotConnected { why: Some(e) }),
         }),
+        StepId::Voice => voice(env),
     }
 }
 
@@ -552,6 +568,8 @@ pub async fn act<O: OptionsSource>(env: &GuidedEnv<O>, step: StepId) -> Report {
             Ok(_) => PASSED,
             Err(e) => Outcome::Failed(e),
         }),
+        // The screen sets it up in its pane; here it is only checked.
+        StepId::Voice => voice(env),
     }
 }
 
@@ -781,6 +799,18 @@ fn claude_code<O>(env: &GuidedEnv<O>) -> Report {
         None => Outcome::NeedsYou(NeedsYou::InstallClaude {
             with: env.claude_install.shown.clone(),
         }),
+    })
+}
+
+fn voice<O>(env: &GuidedEnv<O>) -> Report {
+    let missing = (env.voice_missing)();
+    Report::bare(if missing.is_empty() {
+        PASSED
+    } else {
+        Outcome::NeedsYou(NeedsYou::SetUpVoice {
+            missing,
+            with: env.voice_setup.shown.clone(),
+        })
     })
 }
 

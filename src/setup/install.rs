@@ -152,6 +152,82 @@ pub fn claude_install() -> PaneCommand {
     }
 }
 
+/// What voice control needs from a Linux system.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinuxPackage {
+    /// `parecord`, which records (PipeWire too).
+    Recorder,
+    /// `libgomp.so.1`, which whisper.cpp's build needs and a small system lacks.
+    Gomp,
+}
+
+/// How `want` is installed with the system's own package manager, as root or with `sudo`;
+/// `None` when there is no manager known here. `find` looks a program up.
+pub fn linux_packages(
+    want: &[LinuxPackage],
+    root: bool,
+    find: impl Fn(&str) -> Option<PathBuf>,
+) -> Option<PaneCommand> {
+    const MANAGERS: [(&str, &str, [&str; 2]); 5] = [
+        ("apt-get", "install -y", ["pulseaudio-utils", "libgomp1"]),
+        ("dnf", "install -y", ["pulseaudio-utils", "libgomp"]),
+        ("yum", "install -y", ["pulseaudio-utils", "libgomp"]),
+        (
+            "zypper",
+            "--non-interactive install",
+            ["pulseaudio-utils", "libgomp1"],
+        ),
+        (
+            "pacman",
+            "-S --needed --noconfirm",
+            ["libpulse", "gcc-libs"],
+        ),
+    ];
+    let (manager, verb, names) = MANAGERS.iter().find(|m| find(m.0).is_some())?;
+    let names: Vec<&str> = want
+        .iter()
+        .map(|p| match p {
+            LinuxPackage::Recorder => names[0],
+            LinuxPackage::Gomp => names[1],
+        })
+        .collect();
+    let install = format!("{manager} {verb} {}", names.join(" "));
+    // a new machine has no package lists yet, an old one may have lists that are too old
+    let script = if *manager == "apt-get" {
+        // (and no dialog about services to restart)
+        format!(
+            "export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a; {install} || {{ apt-get update && {install}; }}"
+        )
+    } else {
+        install.clone()
+    };
+    Some(if root {
+        PaneCommand {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script],
+            env: vec![],
+            shown: install,
+        }
+    } else {
+        PaneCommand {
+            program: "sudo".into(),
+            args: vec!["/bin/sh".into(), "-c".into(), script],
+            env: vec![],
+            shown: format!("sudo {install}"),
+        }
+    })
+}
+
+/// How the guided setup sets voice control up: this millhouse's own `voice setup`.
+pub fn voice_setup() -> PaneCommand {
+    PaneCommand {
+        program: std::env::current_exe().unwrap_or_else(|_| "millhouse".into()),
+        args: vec!["voice".into(), "setup".into(), "--yes".into()],
+        env: vec![],
+        shown: "millhouse voice setup".into(),
+    }
+}
+
 /// Runs an install for the plain `millhouse setup`, with the terminal: its output goes
 /// straight to the owner's screen and nothing of it is kept.
 pub trait Installer {
@@ -225,6 +301,39 @@ impl<T: Installer + ?Sized> Installer for std::rc::Rc<T> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn linux_packages_come_from_the_systems_own_manager() {
+        use LinuxPackage::{Gomp, Recorder};
+        let only = |m: &'static str| move |p: &str| (p == m).then(|| PathBuf::from(p));
+        for (manager, want, shown) in [
+            (
+                "apt-get",
+                &[Recorder, Gomp][..],
+                "sudo apt-get install -y pulseaudio-utils libgomp1",
+            ),
+            ("dnf", &[Recorder], "sudo dnf install -y pulseaudio-utils"),
+            (
+                "pacman",
+                &[Recorder],
+                "sudo pacman -S --needed --noconfirm libpulse",
+            ),
+            (
+                "zypper",
+                &[Gomp],
+                "sudo zypper --non-interactive install libgomp1",
+            ),
+        ] {
+            let c = linux_packages(want, false, only(manager)).unwrap();
+            assert_eq!(c.shown, shown);
+            assert_eq!(c.program, PathBuf::from("sudo"));
+        }
+        let c = linux_packages(&[Recorder], true, only("apt-get")).unwrap();
+        assert_eq!(c.program, PathBuf::from("/bin/sh"));
+        assert!(c.args[1].contains("apt-get update"), "{c:?}");
+        assert!(!c.shown.contains("sudo"));
+        assert_eq!(linux_packages(&[Recorder], true, |_| None), None);
+    }
 
     #[test]
     fn brew_on_path_installs_osh_with_brew() {

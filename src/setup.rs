@@ -59,6 +59,13 @@ pub trait Shell {
 
 pub struct RealShell;
 
+/// Whether this terminal is an ssh session from another computer.
+pub fn over_ssh() -> bool {
+    ["SSH_CONNECTION", "SSH_TTY"]
+        .iter()
+        .any(|v| std::env::var_os(v).is_some_and(|v| !v.is_empty()))
+}
+
 impl Shell for RealShell {
     fn run(&self, program: &Path, args: &[&str], interactive: bool) -> io::Result<Output> {
         let mut cmd = Command::new(program);
