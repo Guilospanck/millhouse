@@ -27,6 +27,9 @@ pub type ArgvFn = Arc<dyn Fn(&str, &str) -> Vec<String> + Send + Sync>;
 /// terminal without UTF-8 and draws lines as DEC graphics (`qqqq` in the pane) and other
 /// symbols as `_`.
 ///
+/// `detach-on-destroy on`, for this session: the sandbox has the owner's tmux config, and with
+/// `off` in it the client of a session that ended moves on to another agent's session.
+///
 /// Before `attach` the chain binds two private keys (see [`IGNORE_SIZE_KEY`]) that flip the
 /// typing client's `ignore-size` flag; they must exist before the server types one, or the
 /// bytes would reach the agent as text. Flipping the flag alone does not resize the window
@@ -52,6 +55,12 @@ pub fn attach_argv(sandbox: &str, ticket: &str) -> Vec<String> {
         "-t",
         &pane,
         "mouse",
+        "on",
+        ";",
+        "set-option",
+        "-t",
+        &pane,
+        "detach-on-destroy",
         "on",
         ";",
         "set-option",
@@ -565,6 +574,12 @@ mod tests {
                 "on",
                 ";",
                 "set-option",
+                "-t",
+                "=p-T-0001:",
+                "detach-on-destroy",
+                "on",
+                ";",
+                "set-option",
                 "-g",
                 "user-keys[90]",
                 "\x1b[9990~",
@@ -931,6 +946,79 @@ mod tests {
             .unwrap();
         let mut b = t.spawn(t.redeem(&n, Instant::now()).unwrap()).unwrap();
         read_until(&mut b, "mh-p-x/tmux-name").await;
+    }
+
+    /// The owner's tmux config is in the sandbox too; with `detach-on-destroy off` in it, a
+    /// client whose session ends moves on to another one: another agent's screen under this
+    /// ticket's name, and what is typed goes to that agent. A real tmux server of the test's own.
+    #[tokio::test]
+    async fn a_session_that_ends_never_leaves_its_viewer_on_another_ones() {
+        if std::process::Command::new("tmux")
+            .arg("-V")
+            .output()
+            .is_err()
+        {
+            eprintln!("tmux not installed; skipped");
+            return;
+        }
+        struct Server(tempfile::TempDir);
+        impl Server {
+            fn tmux(&self, args: &[&str]) -> std::process::Output {
+                std::process::Command::new("tmux")
+                    .args(args)
+                    .env("TMUX_TMPDIR", self.0.path())
+                    .env_remove("TMUX")
+                    .output()
+                    .unwrap()
+            }
+        }
+        impl Drop for Server {
+            fn drop(&mut self) {
+                self.tmux(&["kill-server"]);
+            }
+        }
+        let server = Server(tempfile::tempdir().unwrap());
+        for (name, says) in [("p-T-0001", "echo ONE; cat"), ("p-T-0002", "echo TWO; cat")] {
+            let new = [
+                "new-session",
+                "-d",
+                "-s",
+                name,
+                "-x",
+                "80",
+                "-y",
+                "10",
+                says,
+            ];
+            let conf = ["-f", "/dev/null"];
+            assert!(server.tmux(&[&conf[..], &new].concat()).status.success());
+        }
+        let off = ["set-option", "-g", "detach-on-destroy", "off"];
+        assert!(server.tmux(&off).status.success());
+        let dir = server.0.path().display().to_string();
+        let t = Terminals::new(Arc::new(move |sandbox, name| {
+            let argv = attach_argv(sandbox, name);
+            let i = argv.iter().position(|a| a == "tmux").unwrap();
+            let env = ["env", "-u", "TMUX", &format!("TMUX_TMPDIR={dir}")].map(String::from);
+            [&env[..], &argv[i..]].concat()
+        }));
+        let mut b = t.spawn(pending(&t)).unwrap();
+        read_until(&mut b, "ONE").await;
+        assert!(
+            server
+                .tmux(&["kill-session", "-t", "=p-T-0001"])
+                .status
+                .success()
+        );
+        let mut rest = String::new();
+        let ended = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(c) = b.output.recv().await {
+                rest.push_str(&String::from_utf8_lossy(&c));
+            }
+        })
+        .await;
+        assert!(ended.is_ok(), "the viewer went on: {rest:?}");
+        assert!(!rest.contains("TWO"), "{rest:?}");
     }
 
     #[tokio::test]

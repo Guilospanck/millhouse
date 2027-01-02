@@ -137,17 +137,34 @@ cat > "$f.tmp.$$" <<'MILLHOUSE_MH_PY_END'
     };
 }
 
-/// `prepare`'s seed of Claude Code's first-run state, so a fresh `claude` shows none of
+/// The seed of Claude Code's first-run state (at `prepare` and at each session start), so a fresh `claude` shows none of
 /// its four first-run dialogs (theme, onboarding with the security notes, folder trust,
 /// bypass permissions; ruling C7). `$wt` is the folder the session starts in. The config
 /// file is merged, never replaced: a theme already chosen and every other key stay. It is
 /// rewritten (to a temp file, then renamed) only when something changed. A file that is
-/// not JSON is kept beside it as `.corrupt`, as Claude Code itself does.
+/// not JSON is kept beside it as `.corrupt`, as Claude Code itself does. It is written under
+/// Claude Code's own lock (the folder `.claude.json.lock`), so a Claude that runs in the
+/// sandbox does not write an older copy over it; a lock that stays is waited for 5 s only.
 macro_rules! seed_snippet {
     () => {
         r#"python3 - /sandbox/.claude.json "$wt" <<'MILLHOUSE_SEED_END'
-import json, os, sys
+import atexit, json, os, sys, time
 path, wt = sys.argv[1], sys.argv[2]
+lock = path + ".lock"
+for _ in range(100):
+    try:
+        os.mkdir(lock)
+        atexit.register(os.rmdir, lock)
+        break
+    except FileExistsError:
+        try:
+            # its owner renews it every few seconds: an old one was left by a killed program
+            if time.time() - os.stat(lock).st_mtime > 20:
+                os.rmdir(lock)
+                continue
+        except OSError:
+            pass
+        time.sleep(0.05)
 cfg = {}
 try:
     with open(path, encoding="utf-8") as f:
@@ -217,6 +234,8 @@ if [ ""#,
 /// The sandbox's toolchains file (`~/.millhouse/toolchains.env`) is sourced when there is
 /// one: the session gets its `PATH` (`-e`), and the other variables it exports are given to
 /// the tmux server's environment like the token (names only from the `export NAME=` lines).
+/// The worktree is first marked as trusted again ([`seed_snippet`]): without it Claude asks
+/// about the folder with "No, exit" chosen, and the Enter of the typed command ends it.
 pub const START_SCRIPT: &str = concat!(
     "set -eu\n",
     check_ticket!("$3"),
@@ -228,6 +247,12 @@ case "$5" in
   *) echo "bad start mode" >&2; exit 2;;
 esac
 if tmux has-session -t "=$1" 2>/dev/null; then echo alive; exit 0; fi
+wt=$2
+seed() {
+"#,
+    seed_snippet!(),
+    r#"}
+seed || echo "could not mark $wt as trusted" >&2
 t=$(printenv GITHUB_TOKEN || true); if [ -n "$t" ]; then tmux set-environment -g GITHUB_TOKEN "$t" 2>/dev/null || true; fi
 f="$HOME/.millhouse/toolchains.env"
 if [ -f "$f" ] && ( . "$f" ) >/dev/null 2>&1; then
@@ -237,7 +262,7 @@ if [ -f "$f" ] && ( . "$f" ) >/dev/null 2>&1; then
     w=$(printenv "$v" || true); if [ -n "$w" ]; then tmux set-environment -g "$v" "$w" 2>/dev/null || true; fi
   done
 fi
-id=$1 wt=$2 dir=$3 uuid=$4
+id=$1 dir=$3 uuid=$4
 shift 5
 tmux new-session -d -s "$id" -x 200 -y 50 -c "$wt" -e MILLHOUSE_TICKET_DIR="$dir" -e PATH="$PATH" -- claude "$how" "$uuid" --dangerously-skip-permissions --settings /sandbox/.millhouse/session-settings.json --mcp-config /sandbox/.millhouse/mcp.json --plugin-dir /sandbox/.millhouse/plugin "$@"
 tmux set-option -t "=$id:" window-size latest
@@ -828,7 +853,6 @@ mod tests {
     fn start_argv_puts_no_ticket_text_in_the_script() {
         let f = tf();
         let a = start_argv("p-T-0007", &f, UUID, Start::New, &budget(), None);
-        assert!(!START_SCRIPT.contains('{'));
         assert_eq!(&a[..4], ["sh", "-c", START_SCRIPT, "sh"]);
         assert_eq!(
             &a[4..],
@@ -1115,6 +1139,34 @@ mod tests {
         );
         assert!(sh.run(&r, 1).status.success());
         assert_eq!(sh.tmux_calls()[5][16..18], ["--resume", UUID]);
+        // Each start says again that the folder is trusted: a Claude that runs in the sandbox
+        // may have written its own copy of the config over what `prepare` put there, and a
+        // session that asks about its folder ends at the first Enter.
+        let cfg = format!("{}/.claude.json", sh.root());
+        let trusted = || {
+            let v: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+            let wt = format!("{}/tickets/p-T-0007/repo", sh.root());
+            (v["projects"][&wt]["hasTrustDialogAccepted"].clone(), v)
+        };
+        assert_eq!(trusted().0, true);
+        std::fs::write(&cfg, r#"{"theme":"light","projects":{"/x":{"k":1}}}"#).unwrap();
+        // a lock that a killed Claude left is no reason to wait
+        let lock = format!("{cfg}.lock");
+        std::fs::create_dir(&lock).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        std::fs::File::open(&lock)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let began = std::time::Instant::now();
+        assert!(sh.run(&r, 1).status.success());
+        assert!(began.elapsed() < std::time::Duration::from_secs(4));
+        assert!(!std::path::Path::new(&lock).exists());
+        let (yes, v) = trusted();
+        assert_eq!(yes, true);
+        assert_eq!(v["theme"], "light");
+        assert_eq!(v["projects"]["/x"]["k"], 1);
         // Bad values never reach tmux.
         let n = sh.tmux_calls().len();
         for (ticket, dir, uuid, how) in [
