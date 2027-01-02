@@ -50,6 +50,9 @@ pub struct Settings {
     pub model: String,
     /// The silence that ends an utterance.
     pub silence_secs: f32,
+    /// Keep the speech model in memory while voice control is in use (on macOS: about
+    /// 830 MB with the large one), where whisper.cpp comes with its `whisper-server`.
+    pub keep_model: bool,
     /// Send ticket titles, output lines and an agent's screen to Claude; without them only
     /// numbers, projects and states.
     pub titles: bool,
@@ -68,6 +71,7 @@ impl Default for Settings {
             },
             model: "claude-sonnet-5-6".into(),
             silence_secs: 2.0,
+            keep_model: cfg!(target_os = "macos"),
             titles: true,
         }
     }
@@ -134,6 +138,12 @@ pub fn model_path(home: &Path, speech: Speech) -> PathBuf {
 
 /// The folder in `<home>/voice` that `millhouse voice setup` puts whisper.cpp in on Linux.
 pub const WHISPER_DIR: &str = "whisper-b5907";
+
+/// The `whisper-server` next to that `whisper-cli`.
+pub fn whisper_server(cli: &Path) -> Option<PathBuf> {
+    let p = cli.with_file_name("whisper-server");
+    p.is_file().then_some(p)
+}
 
 /// `whisper-cli`: an installed one, else the one setup downloaded.
 pub fn whisper(home: &Path) -> Option<PathBuf> {

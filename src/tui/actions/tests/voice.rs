@@ -1339,6 +1339,7 @@ impl Hearing {
             program: program("whisper", "echo x >> written; cat said"),
             model: "m".into(),
             language: "en".into(),
+            server: None,
         };
         let claude = crate::voice::understand::Understand {
             claude: program(
@@ -1405,7 +1406,7 @@ fn zooms() -> Value {
 /// and nothing of it showed.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_silence_is_used_to_understand() {
-    let mut h = Hearing::new("Zoom the board.", zooms(), &[(0.5, LOUD)]);
+    let mut h = Hearing::new("Make the board big.", zooms(), &[(0.5, LOUD)]);
     let ahead = h.until(2.2, |h| !h.lines("asked").is_empty()).await;
     assert!(ahead.is_some_and(|s| s < 1.9), "{ahead:?}");
     assert!(
@@ -1416,17 +1417,55 @@ async fn the_silence_is_used_to_understand() {
     assert!(!h.t.v.visible(Instant::now()) && h.t.v.said.is_none());
     let took = h.until(5.0, |h| h.t.f.layout.zoom.is_some()).await;
     assert!(took.is_some(), "{:?}", h.t.v.note);
-    assert_eq!(h.t.v.said.as_deref(), Some("Zoom the board."));
+    assert_eq!(h.t.v.said.as_deref(), Some("Make the board big."));
     assert_eq!((h.lines("written").len(), h.lines("asked").len()), (1, 1));
     assert!(h.lines("asked")[0].contains("open_microphone"));
     assert!(h.all_ended().await);
+}
+
+/// Going somewhere needs neither Claude nor the silence, and what the owner says next is heard.
+#[tokio::test(flavor = "multi_thread")]
+async fn going_somewhere_is_quick() {
+    let parts = [(0.5, LOUD)];
+    let mut h = Hearing::new("Show me the details, and then zoom them.", zooms(), &parts);
+    let took = h.until(4.0, |h| h.t.f.layout.zoom.is_some()).await;
+    assert!(took.is_some_and(|s| s < 1.6), "{took:?}");
+    assert_eq!(h.t.f.layout.zoom, Some(Part::Details));
+    assert_eq!(h.t.marks(), [Mark::Done, Mark::Done]);
+    assert!(h.lines("asked").is_empty());
+    assert!(h.until(1.0, |h| h.t.v.mic().is_some()).await.is_some());
+    assert!(h.all_ended().await);
+
+    // the owner types to an agent: somebody else may have said it
+    let mut h = Hearing::new("Show me the details.", json!([{"do": "ignore"}]), &parts);
+    h.t.f.app.in_session = true;
+    let focus = h.t.f.layout.focus;
+    assert!(
+        h.until(5.0, |h| !h.lines("asked").is_empty())
+            .await
+            .is_some()
+    );
+    h.until(2.5, |_| false).await;
+    assert!(h.t.f.app.in_session && h.t.f.layout.focus == focus);
+
+    // an open box, or a question of Claude's: the words may be for that
+    let mut h = Hearing::new("Show me the details.", zooms(), &parts);
+    h.t.f.ui.overlay = Some(Overlay::RemoveComputer(
+        crate::tui::computer_box::RemoveComputerBox::new("other"),
+    ));
+    h.t.v.close_mic();
+    assert!(
+        h.until(5.0, |h| !h.lines("asked").is_empty())
+            .await
+            .is_some()
+    );
 }
 
 /// The owner goes on after a pause: what was understood of the first half is thrown away.
 #[tokio::test(flavor = "multi_thread")]
 async fn half_an_utterance_has_no_effect() {
     let parts = [(0.5, LOUD), (1.4, 0.0), (0.5, LOUD)];
-    let mut h = Hearing::new("Zoom the board.", zooms(), &parts);
+    let mut h = Hearing::new("Make the board big.", zooms(), &parts);
     assert!(
         h.until(2.2, |h| h.lines("asked").len() == 1)
             .await
@@ -1435,7 +1474,7 @@ async fn half_an_utterance_has_no_effect() {
     let first = h.lines("pids")[0].parse::<i32>().unwrap();
     std::fs::write(
         h.dir.path().join("said"),
-        "Zoom the board, no, the details.",
+        "Make the board big, no, the details.",
     )
     .unwrap();
     let details = json!([{"do": "zoom", "part": "details"}]);
@@ -1465,13 +1504,17 @@ async fn a_short_first_word_does_not_cut_the_sentence() {
         let heard = h.until(2.0, |h| h.lines("written").len() == 1).await;
         assert!(heard.is_some());
         h.until(0.3, |_| false).await;
-        std::fs::write(h.dir.path().join("said"), "Zoom the board.").unwrap();
+        std::fs::write(h.dir.path().join("said"), "Make the board big.").unwrap();
         assert!(
             h.until(6.0, |h| h.t.f.layout.zoom.is_some())
                 .await
                 .is_some()
         );
-        assert_eq!(h.t.v.said.as_deref(), Some("Zoom the board."), "{first}");
+        assert_eq!(
+            h.t.v.said.as_deref(),
+            Some("Make the board big."),
+            "{first}"
+        );
         assert!(h.all_ended().await);
     }
 }
@@ -1497,7 +1540,7 @@ async fn a_box_that_asks_starts_a_new_recording() {
 /// What was understood for a screen that is not there any more is asked again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_changed_screen_is_understood_again() {
-    let mut h = Hearing::new("Zoom the board.", zooms(), &[(0.5, LOUD)]);
+    let mut h = Hearing::new("Make the board big.", zooms(), &[(0.5, LOUD)]);
     assert!(
         h.until(2.2, |h| h.lines("asked").len() == 1)
             .await
@@ -1517,7 +1560,7 @@ async fn a_changed_screen_is_understood_again() {
 #[tokio::test(flavor = "multi_thread")]
 async fn nothing_runs_on_after_the_microphone_closes() {
     for mute in [true, false] {
-        let mut h = Hearing::new("Zoom the board.", zooms(), &[(0.5, LOUD)]);
+        let mut h = Hearing::new("Make the board big.", zooms(), &[(0.5, LOUD)]);
         assert!(
             h.until(2.2, |h| h.lines("asked").len() == 1)
                 .await
@@ -1545,7 +1588,7 @@ async fn nothing_runs_on_after_the_microphone_closes() {
 /// A question: "no" needs no long silence, a plain yes a longer one, and neither asks Claude.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_short_answer_is_quick() {
-    for (said, least, most) in [("No.", 0.5, 1.7), ("Yes.", 1.1, 2.0)] {
+    for (said, least, most) in [("No.", 0.35, 1.7), ("Yes.", 1.1, 2.0)] {
         let mut h = Hearing::new(said, zooms(), &[(0.5, LOUD)]);
         let words = h.t.v.sound.take();
         let mut rx = live_pane(&mut h.t.f, "T-1", b"");
@@ -1615,7 +1658,8 @@ async fn live_claude_understands_plain_speech() {
         .expect("claude");
     let u = std::sync::Arc::new(Understand {
         claude,
-        model: crate::voice::settings::Settings::default().model,
+        model: std::env::var("MH_VOICE_MODEL")
+            .unwrap_or_else(|_| crate::voice::settings::Settings::default().model),
         boxes: boxes::CATALOGUE,
     });
     // what is said, and what each step must hold, in order
@@ -1742,17 +1786,21 @@ async fn live_claude_understands_plain_speech() {
             for (k, v) in more.as_object().unwrap() {
                 input[k] = v.clone();
             }
-            tokio::spawn(async move { (said, want, u.steps(&input).await) })
+            tokio::spawn(async move {
+                let began = Instant::now();
+                let got = u.steps(&input).await;
+                (said, want, got, began.elapsed())
+            })
         })
         .collect();
     let mut bad = vec![];
     for r in runs {
-        let (said, want, got) = r.await.unwrap();
+        let (said, want, got, took) = r.await.unwrap();
         let got = match got {
             Ok(s) => s.iter().map(|s| json!(s).to_string()).collect::<Vec<_>>(),
             Err(e) => vec![format!("error: {e}")],
         };
-        println!("{said}\n    {}", got.join("\n    "));
+        println!("{said}\n    {took:.1?}\n    {}", got.join("\n    "));
         let mut at = got.iter();
         let ok = want
             .iter()

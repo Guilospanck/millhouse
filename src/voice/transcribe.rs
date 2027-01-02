@@ -1,7 +1,8 @@
-//! Speech to text with whisper.cpp's `whisper-cli`, on this computer: one process for each
-//! utterance, no server and no port.
+//! Speech to text with whisper.cpp, on this computer: its server when the model is loaded
+//! (`super::server`), else one `whisper-cli` for each utterance.
 
 use super::record::RATE;
+use super::server::Server;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -16,6 +17,7 @@ pub struct Whisper {
     pub program: PathBuf,
     pub model: PathBuf,
     pub language: String,
+    pub server: Option<Server>,
 }
 
 /// `samples` (mono, [`RATE`]) as a WAV file.
@@ -78,6 +80,11 @@ impl Whisper {
     /// The text of `samples`; `Ok(None)` when nothing was said. The sound's file is gone when
     /// this returns (or is dropped), whatever happened.
     pub async fn text(&self, samples: &[i16], hint: &str) -> Result<Option<String>, String> {
+        if let Some(server) = &self.server
+            && let Some(raw) = server.text(samples, hint).await
+        {
+            return Ok(said(&raw));
+        }
         let dir = tempfile::Builder::new()
             .prefix("mh-voice-")
             .tempdir()
@@ -177,6 +184,7 @@ mod tests {
             program: prog,
             model: "m".into(),
             language: "en".into(),
+            server: None,
         };
         assert!(w.text(&[0; 100], "x").await.is_err());
         let seen = std::fs::read_to_string(seen).unwrap();

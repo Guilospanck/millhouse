@@ -19,9 +19,11 @@ use super::pane::{PaneState, claims_size};
 use super::state::{App, BoardChoice};
 use super::view::project_names;
 use crate::ticket::Status;
+use crate::voice::nav;
 use crate::voice::phrases::{self, Reply};
 use crate::voice::record::{self, Heard, Hint};
-use crate::voice::settings::{Listen, Settings, model_path, whisper};
+use crate::voice::server::Server;
+use crate::voice::settings::{Listen, Settings, model_path, whisper, whisper_server};
 use crate::voice::steps::{Act, BoxName, Direction, Lane, MAX_COUNT, PartName, Step};
 use crate::voice::transcribe::{Whisper, hint};
 use crate::voice::understand::Understand;
@@ -65,6 +67,8 @@ const ASK_LIMIT: Duration = Duration::from_secs(60);
 const NOTE_STAYS: Duration = Duration::from_secs(30);
 const MIC_RETRY: Duration = Duration::from_secs(3);
 const MIC_TRIES: u8 = 3;
+/// The speech model stays in memory this long after the microphone closed.
+const KEEP_MODEL: Duration = Duration::from_secs(5 * 60);
 const MAX_LOOKS: u8 = 3;
 const RECENT: usize = 6;
 /// After this many utterances in a row that were for somebody else, the open microphone no
@@ -93,11 +97,17 @@ impl Kit {
         if !model.is_file() {
             return Err("voice is not set up: run millhouse voice setup".into());
         }
+        let program = whisper(home).ok_or("voice is not set up: run millhouse voice setup")?;
+        let language = settings.language.clone();
+        let server = whisper_server(&program)
+            .filter(|_| settings.keep_model)
+            .map(|p| Server::new(p, model.clone(), language.clone()));
         Ok(Kit {
             whisper: Whisper {
-                program: whisper(home).ok_or("voice is not set up: run millhouse voice setup")?,
+                program,
                 model,
-                language: settings.language.clone(),
+                language,
+                server,
             },
             claude: Understand {
                 claude: find("claude")?,
@@ -106,6 +116,15 @@ impl Kit {
             },
             settings,
         })
+    }
+
+    /// Keep the speech model loaded, or not.
+    fn loaded(&self, yes: bool) {
+        match &self.whisper.server {
+            Some(s) if yes => s.warm(),
+            Some(s) => s.rest(),
+            None => {}
+        }
     }
 
     pub async fn text(&self, sound: &[i16], names: &[String]) -> Result<Option<String>, String> {
@@ -305,6 +324,8 @@ pub struct Voice {
     ready: Option<Plan>,
     /// Utterances in a row that were for somebody else.
     ignored: u8,
+    /// When the microphone was last on.
+    mic_at: Option<Instant>,
     muted: bool,
     mic_fails: u8,
     mic_after: Option<Instant>,
@@ -362,6 +383,7 @@ impl Voice {
             mic_no: 0,
             ready: None,
             ignored: 0,
+            mic_at: None,
             muted: false,
             mic_fails: 0,
             mic_after: None,
@@ -597,6 +619,14 @@ impl Voice {
             && !self.muted
             && app.focused != Some(false)
             && matches!(self.phase, Phase::Idle);
+        if self.mic.is_some() || self.listening() {
+            self.mic_at = Some(now);
+        } else if self.mic_at.is_some_and(|t| now > t + KEEP_MODEL) {
+            self.mic_at = None;
+            if let Ok(kit) = &self.kit {
+                kit.loaded(false);
+            }
+        }
         if !want {
             self.mic = None;
             return;
@@ -621,6 +651,16 @@ impl Voice {
             None => record::Recorder::fake(),
         };
         self.mic = Some((no, Mic::new(rec)));
+        self.load();
+    }
+
+    /// Load the speech model; [`Voice::tend_mic`] lets it go.
+    fn load(&mut self) {
+        // also for a microphone that fails at once
+        self.mic_at = Some(Instant::now());
+        if let Ok(kit) = &self.kit {
+            kit.loaded(true);
+        }
     }
 
     /// Somebody is in the middle of saying something.
@@ -692,8 +732,28 @@ impl Voice {
         });
     }
 
+    /// Where the owner can go without Claude; `None` when what is said may be for something
+    /// else: a question, an open box, steps that run.
+    /// Nor from the open microphone while the owner types: somebody else may have said it, and
+    /// the next keys would go elsewhere.
+    fn places(&self, open: bool, app: &App, ui: &Ui, now: Instant) -> Option<nav::Places> {
+        let types =
+            app.in_session || self.touched || self.hands_at.is_some_and(|t| now < t + HANDS_REST);
+        let free = !self.busy() && self.asked.is_none() && ui.overlay.is_none();
+        (free && !(open && types)).then(|| nav::Places {
+            projects: project_names(app),
+            project: app.project.clone().filter(|_| !app.whole),
+            tickets: app.tickets.iter().map(|t| t.id.clone()).collect(),
+            agents: agent_rows(app)
+                .into_iter()
+                .filter(|r| r.computer == app.computer)
+                .map(|r| r.ticket)
+                .collect(),
+        })
+    }
+
     /// A recording that goes on: work on it at a pause, and no longer once it was none.
-    fn hint(&mut self, of: Rec, h: Hint, app: &App, layout: &Layout, ui: &Ui) {
+    fn hint(&mut self, of: Rec, h: Hint, app: &App, layout: &Layout, ui: &Ui, now: Instant) {
         let from = match of {
             Rec::Open(_) => From::OpenMic,
             Rec::Key(_) => From::Key,
@@ -706,7 +766,9 @@ impl Voice {
             question: need.is_some(),
             yes: matches!(need, Some(Need::Nothing | Need::Yes)),
             steps: self.busy(),
+            open: from == From::OpenMic,
         };
+        let places = self.places(from == From::OpenMic, app, ui, now);
         let mic = match (of, &mut self.mic, &mut self.phase) {
             (Rec::Open(no), Some((n, m)), _) if *n == no => m,
             (Rec::Key(no), _, Phase::Listening { rec, .. }) if no == self.no => rec,
@@ -716,7 +778,7 @@ impl Voice {
         mic.early = None;
         if let (Hint::Pause(n, sound), Ok(kit)) = (h, &self.kit) {
             let names = context::names(app);
-            mic.work(kit.clone(), (n, sound), names, input, ask, short);
+            mic.work(kit.clone(), (n, sound), names, input, ask, (short, places));
         }
     }
 
@@ -724,6 +786,10 @@ impl Voice {
     pub fn stop_all(&mut self, app: &mut App, ui: &mut Ui) {
         self.stop_work();
         self.mic = None;
+        self.mic_at = None;
+        if let Ok(kit) = &self.kit {
+            kit.loaded(false);
+        }
         self.decline(app, ui);
         self.drop_steps("stopped");
     }
@@ -746,6 +812,7 @@ impl Voice {
             record::Recorder::fake()
         };
         let rec = Mic::new(rec);
+        self.load();
         self.phase = Phase::Listening { rec, reply, by_key };
     }
 
@@ -838,7 +905,7 @@ impl Voice {
                     Heard::Failed(m) => self.tell(clean(&m)),
                 }
             }
-            Ev::Hint(of, h) => self.hint(of, h, app, layout, ui),
+            Ev::Hint(of, h) => self.hint(of, h, app, layout, ui, now),
             Ev::Said(no, r) if no == self.no => {
                 let reply = matches!(self.phase, Phase::Writing { reply: true });
                 self.phase = Phase::Idle;
@@ -952,7 +1019,10 @@ impl Voice {
                 }
             };
         }
-        if open {
+        let nav = self
+            .places(open, app, ui, now)
+            .and_then(|p| nav::steps(s, &p));
+        if open && nav.is_none() {
             let to_box = ui.overlay.as_ref().is_some_and(boxes::asks);
             match answer {
                 Some(Reply::Stop) if self.busy() || !self.later.is_empty() => {}
@@ -1008,6 +1078,10 @@ impl Voice {
                 return;
             }
             None => {}
+        }
+        if let Some(steps) = nav {
+            self.queue = steps.into();
+            return;
         }
         if let Some(step) = phrases::step(s) {
             self.queue.push_back(step);

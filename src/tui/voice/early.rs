@@ -5,6 +5,7 @@
 
 use super::Kit;
 use crate::tui::actions::clean;
+use crate::voice::nav::{self, Places};
 use crate::voice::phrases::{self, Reply};
 use crate::voice::record::{RATE, Recorder};
 use crate::voice::steps::Step;
@@ -16,7 +17,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 /// Claude is asked ahead at most this often for one recording.
-const MAX_ASKS: u8 = 2;
+const MAX_ASKS: u8 = 3;
 /// Longer than this is dictation, with many pauses.
 const MAX_SOUND: usize = 15 * RATE as usize;
 /// The silence after a plain yes: "yes" may be the start of "yes, but...".
@@ -39,7 +40,8 @@ impl Mic {
     }
 
     /// Work on `sound`, which ended in pause number `pause`. `input`: what Claude gets
-    /// besides the words; `ask`: it may be asked.
+    /// besides the words; `ask`: it may be asked; `places`: where the owner can go without
+    /// Claude.
     pub fn work(
         &mut self,
         kit: Arc<Kit>,
@@ -47,7 +49,7 @@ impl Mic {
         names: Vec<String>,
         input: Value,
         ask: bool,
-        short: Short,
+        (short, places): (Short, Option<Places>),
     ) {
         let (text_to, text) = oneshot::channel();
         let (steps_to, steps) = oneshot::channel();
@@ -59,11 +61,16 @@ impl Mic {
             let claude = ask.then(|| kit.claude.start());
             let text = kit.text(&sound, &names).await;
             let said = text.as_ref().ok().cloned().flatten();
-            if let Some(d) = said.as_deref().and_then(|s| silence_after(s, short)) {
+            // going somewhere does no harm when the owner goes on talking: an open
+            // microphone hears the rest as the next wish
+            let nav = matches!((&said, &places), (Some(s), Some(p)) if nav::steps(s, p).is_some());
+            let quick = said.as_deref().and_then(|s| silence_after(s, short));
+            if let Some(d) = (nav && short.open).then_some(Duration::ZERO).or(quick) {
                 enough.after(pause, d);
             }
             let _ = text_to.send(text);
             if let (Some(Ok(claude)), Some(said)) = (claude, said)
+                && !nav
                 && is_whole(&said)
             {
                 asks.fetch_add(1, Ordering::SeqCst);
@@ -143,6 +150,8 @@ pub(super) struct Short {
     pub yes: bool,
     /// Steps run.
     pub steps: bool,
+    /// The microphone opens again by itself.
+    pub open: bool,
 }
 
 /// The silence that is enough after `said`. Only for what answers a question or stops the

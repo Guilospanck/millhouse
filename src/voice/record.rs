@@ -27,7 +27,7 @@ const STALLED: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 const LONGEST: Duration = Duration::from_secs(120);
 /// After this long without a sound the utterance may be over: what was said so far is given
 /// out, to be worked on while the microphone listens on.
-const PAUSE: Duration = Duration::from_millis(600);
+const PAUSE: Duration = Duration::from_millis(400);
 
 /// How a recording ended.
 #[derive(Debug, Clone, PartialEq)]
@@ -409,13 +409,16 @@ pub fn play(
     std::thread::spawn(move || {
         let quiet = (0..).map(|i| if i % 2 == 0 { 3 } else { -3 });
         let mut all = sound.into_iter().chain(quiet);
-        loop {
+        let began = Instant::now();
+        for n in 1.. {
             let part = all.by_ref().take(FRAME);
             let part = part.map(|x: i16| f32::from(x) / 32768.0).collect();
             if tx.send(Ok(part)).is_err() {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(20));
+            // by the clock: a sleep is always a little too long
+            let due = began + Duration::from_millis(20) * n;
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
         }
     });
     std::thread::spawn(move || {
@@ -633,7 +636,7 @@ mod tests {
         assert!(!feed(&mut e, &tone(2.0, 0.001)));
         assert_eq!(e.pauses(), None, "nobody spoke yet");
         assert!(!feed(&mut e, &tone(1.0, 0.2)));
-        assert!(!feed(&mut e, &tone(0.5, 0.001)));
+        assert!(!feed(&mut e, &tone(0.3, 0.001)));
         assert_eq!(e.pauses(), None);
         assert!(!feed(&mut e, &tone(0.2, 0.001)));
         assert_eq!((e.pauses(), e.pauses()), (Some(1), None));
@@ -642,7 +645,7 @@ mod tests {
         assert_eq!(e.pause(), None);
         assert!(!feed(&mut e, &tone(0.7, 0.001)));
         assert_eq!(e.pauses(), Some(2));
-        assert!(feed(&mut e, &tone(0.7, 0.001)));
+        assert!(feed(&mut e, &tone(0.9, 0.001)));
         assert!(matches!(
             e.outcome(vec![1; 9], false),
             Heard::Speech(_, Some(2))
