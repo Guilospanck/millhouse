@@ -34,6 +34,7 @@ pub mod mcp;
 pub use feed::{FeedView, feed_lines};
 pub mod overlay;
 mod usage;
+pub mod voice;
 
 /// A clickable thing, for the mouse input.
 #[derive(Debug, Clone, PartialEq)]

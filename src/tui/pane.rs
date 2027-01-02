@@ -175,6 +175,19 @@ impl Pane {
         }
     }
 
+    /// [`Pane::send_typed`] that says whether the session took all of it.
+    pub fn try_send_typed(&self, bytes: Vec<u8>, claim: bool) -> bool {
+        let Some(i) = self
+            .input
+            .as_ref()
+            .filter(|_| self.state == PaneState::Live)
+        else {
+            return false;
+        };
+        (!claim || i.try_send(Frame::Focus(true)).is_ok())
+            && i.try_send(Frame::Bytes(bytes)).is_ok()
+    }
+
     /// Resize the screen, and tell the server when the size changed.
     pub fn resize(&mut self, cols: u16, rows: u16) {
         let (cols, rows) = clamp_size((cols, rows));

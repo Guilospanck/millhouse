@@ -27,7 +27,7 @@ use crate::pricing::is_usage_limit;
 use crate::projects::{PROJECTS_DIR, ProjectFile, check_repo_url, read_project};
 use crate::runner_state::{
     Asked, Chat, ImageCall, ImageFail, ImageRef, KeptSession, Message, Mode, Queued, RunRecord,
-    RunnerState, RunnerStatus, SessionRun, StepProgress, StepTime, Teardown, TicketState,
+    RunnerState, RunnerStatus, SessionRun, StepProgress, StepTime, Teardown, TicketState, Turn,
     WaitReason,
 };
 use crate::session_ctl::{
@@ -2319,6 +2319,46 @@ impl<T: OshTransport> Runner<T> {
             .map_err(|e| HandBackError::Store(e.to_string()))?;
         (l.idle, l.typed, l.typed_next, l.release) = (false, true, true, false);
         Ok(HandBack::Typed)
+    }
+
+    /// Whether the agent of ticket `id` is in the middle of a turn, from the events its
+    /// session writes. It changes nothing: no session is started and nothing is typed.
+    pub async fn turn(&self, id: &str) -> Result<Turn, HandBackError> {
+        let _op = self.sandbox_op(id).map_err(HandBackError::Moving)?;
+        let id2 = id.to_string();
+        let t = self
+            .with_store(move |s| s.get(&id2))
+            .await
+            .map_err(|e| HandBackError::Store(e.to_string()))?;
+        if t.status == Status::Done {
+            return Err(HandBackError::Done);
+        }
+        if self.inner.state.ticket(id).session.is_none() {
+            return Err(HandBackError::NoSession);
+        }
+        let (context, _, project) = self.settings(&t).map_err(HandBackError::Store)?;
+        let sandbox = sandbox_name(context, &project);
+        let t_id = tid(id).map_err(HandBackError::Store)?;
+        let f = TicketFiles::for_ticket(&t_id);
+        let store = |e: OshError| HandBackError::Store(e.to_string());
+        let (view, events, last) = self
+            .fold_last(&sandbox, &f, SessionView::default(), 0)
+            .await
+            .map_err(store)?;
+        // A session started with no prompt waits at its input, though no stop says so.
+        let bare = matches!(
+            &last,
+            Some(SessionEvent::SessionStart { source, .. }) if source != "compact"
+        );
+        let ctl = &self.inner.ctl;
+        // one that was killed in a turn writes no end of it
+        let idle = view.idle
+            || bare
+            || !self
+                .osh_retried(|| ctl.alive(&sandbox, &t_id))
+                .await
+                .map_err(store)?;
+        Ok(Turn { idle, events })
     }
 
     /// Set ticket `id`'s "ask before each step" switch; with a session a run follows, the
@@ -8016,6 +8056,11 @@ pub async fn start_with<T: OshTransport, F: OshTransport>(
     status.set_hand_backer(Some(Arc::new(move |id| {
         let r = handing.clone();
         Box::pin(async move { r.hand_back(&id).await })
+    })));
+    let reading = runner.clone();
+    status.set_turn_reader(Some(Arc::new(move |id| {
+        let r = reading.clone();
+        Box::pin(async move { r.turn(&id).await })
     })));
     let switching = runner.clone();
     status.set_ask_before_setter(Some(Arc::new(move |id, on| {

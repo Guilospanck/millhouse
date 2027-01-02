@@ -148,7 +148,7 @@ impl<A: ApiLike> Actor<A> {
                         ui,
                         &link,
                         "opening GitHub's token page...",
-                        cfg!(target_os = "macos"),
+                        super::opens_links(),
                         now,
                     );
                     ui.overlay = Some(Overlay::Token(b));
@@ -438,9 +438,7 @@ fn run_jump(app: &mut App, layout: &mut Layout, ui: &mut Ui, item: JumpItem, now
             };
         }
         JumpItem::Project(p) => {
-            app.project = Some(p);
-            app.ticket = None;
-            app.agent_sel = None;
+            select::choose_project(app, p);
             layout.focus = if layout.visible(Part::Board) {
                 Part::Board
             } else {
@@ -468,6 +466,7 @@ fn run_jump(app: &mut App, layout: &mut Layout, ui: &mut Ui, item: JumpItem, now
                 JumpCmd::Unzoom => layout.zoom = None,
                 JumpCmd::LayoutReset => layout.reset(),
                 JumpCmd::StartServer => super::start_server(app, ui, now),
+                JumpCmd::OpenWeb => super::open_web(app, ui, now),
                 JumpCmd::Mcp => super::open_mcp(app, ui, now),
                 // run by the caller, which can reach the server
                 JumpCmd::Act(_) => {}

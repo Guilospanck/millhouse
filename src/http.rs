@@ -520,6 +520,7 @@ pub fn router_with_remotes(
         .route("/tickets/{project}/{number}/comments", post(add_comment))
         .route("/tickets/{project}/{number}/answer", post(answer_ticket))
         .route("/tickets/{project}/{number}/next", post(hand_back))
+        .route("/tickets/{project}/{number}/turn", get(ticket_turn))
         .route(
             "/tickets/{project}/{number}/ask-before",
             post(set_ask_before),
@@ -1497,6 +1498,29 @@ async fn hand_back(
             eprintln!("millhouse: hand-back failed: {m}");
             Err(ApiError::internal())
         }
+    }
+}
+
+/// Whether the ticket's agent is in the middle of a turn (voice control waits for its end).
+async fn ticket_turn(
+    State(s): State<AppState>,
+    ApiPath((project, number)): ApiPath<(String, String)>,
+) -> Result<Json<crate::runner_state::Turn>, ApiError> {
+    let id = path_id(&s, &project, &number).await?;
+    let id2 = id.clone();
+    let store = s.store.clone();
+    blocking(move || store.get(&id2)).await?;
+    let read = s
+        .runner
+        .turn_reader()
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "the runner is not running"))?;
+    match read(id).await {
+        Ok(t) => Ok(Json(t)),
+        Err(HandBackError::Store(m)) => {
+            eprintln!("millhouse: reading the agent's turn failed: {m}");
+            Err(ApiError::internal())
+        }
+        Err(e) => Err(ApiError::new(StatusCode::CONFLICT, e.to_string())),
     }
 }
 

@@ -14,6 +14,8 @@ use serde_json::json;
 use std::cell::RefCell;
 use std::time::Duration;
 
+mod voice;
+
 #[derive(Default)]
 struct Fake {
     calls: RefCell<Vec<String>>,
@@ -27,6 +29,8 @@ struct Fake {
     hang_queue: std::cell::Cell<bool>,
     /// What `GET /api/contexts` answers (null: nothing known).
     contexts: RefCell<Value>,
+    /// What reading an agent's turn answers, in order; the last one stays.
+    turns: RefCell<Vec<(bool, u64)>>,
 }
 
 impl Fake {
@@ -208,6 +212,16 @@ impl ApiLike for &Fake {
             .borrow()
             .clone()
             .unwrap_or_else(|| "typed".into()))
+    }
+    async fn turn(&self, id: &str) -> Result<crate::runner_state::Turn, ApiErr> {
+        self.log(format!("turn {id}"))?;
+        let mut left = self.turns.borrow_mut();
+        let (idle, events) = if left.len() > 1 {
+            left.remove(0)
+        } else {
+            left.first().copied().unwrap_or((true, 0))
+        };
+        Ok(crate::runner_state::Turn { idle, events })
     }
     async fn ask_before(&self, id: &str, on: bool) -> Result<(), ApiErr> {
         self.log(format!("ask_before {id} {on}"))
@@ -2982,7 +2996,7 @@ async fn o_opens_the_link_and_never_types_into_the_field() {
     let mut f = token_fix();
     f.key(KeyCode::Char('t')).await;
     f.key(KeyCode::Char('o')).await;
-    if cfg!(target_os = "macos") {
+    if opens_links() {
         assert!(
             matches!(&f.ui.jobs[..], [Job::OpenLink { url }] if url.starts_with("https://github.com/settings"))
         );
@@ -3414,7 +3428,7 @@ async fn o_opens_the_selected_tickets_pull_request() {
         t.pr_url = Some("https://github.com/acme/app/pull/12".into());
     }
     f.key(KeyCode::Char('o')).await;
-    if cfg!(target_os = "macos") {
+    if opens_links() {
         assert!(
             f.ui.jobs.iter().any(|j| matches!(j,
                 Job::OpenLink { url } if url == "https://github.com/acme/app/pull/12")),

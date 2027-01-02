@@ -43,6 +43,7 @@ export type JumpAct =
   | 'MoveLeft'
   | 'MoveRight'
   | 'OpenPr'
+  | 'OpenRepo'
   | 'NextNeedsYou'
   | 'EnterSession'
   | 'HandBack'
@@ -114,6 +115,7 @@ export function commands(ctx: JumpCtx): JumpCommand[] {
   if (ctx.project) {
     add(project, 'edit playbook', 'EditPlaybook')
     add(project, `toolchains for ${ctx.project}`, 'Toolchains')
+    add(project, `open the repository of ${ctx.project}`, 'OpenRepo')
     if (tokenForProject(ctx.projects.find((p) => p.name === ctx.project))) {
       add(project, `github token for ${ctx.project}`, 'ProjectToken')
     }

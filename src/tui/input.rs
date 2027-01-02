@@ -67,6 +67,8 @@ pub enum Action {
     ToggleAskBefore,
     /// `o`: open the ticket's pull request in the browser.
     OpenPr,
+    /// `O`: open the page of the project's repository in the browser.
+    OpenRepo,
     Shell,
     /// `t` on a ticket blocked on the GitHub token: the dialog that takes it.
     TokenDialog,
@@ -161,6 +163,7 @@ pub const KEYS: &[(&str, &str)] = &[
         "edit the ticket; on a project, its playbook in your editor",
     ),
     ("o", "open the ticket's pull request in the browser"),
+    ("O", "open the project's repository page in the browser"),
     ("Q", "queue the selected ticket (on the board)"),
     ("u", "unqueue the ticket"),
     (
@@ -183,6 +186,10 @@ pub const KEYS: &[(&str, &str)] = &[
     ("/", "search"),
     ("?", "this list"),
     (": or cmd-k", "jump box: a ticket, a project or a command"),
+    (
+        "ctrl-\\",
+        "voice: mute or open the microphone, anywhere (set up with millhouse voice setup)",
+    ),
     ("S", "start the board's server (when it is not running)"),
     (
         "A",
@@ -286,6 +293,7 @@ pub fn key_action(k: KeyEvent, ctx: KeyCtx) -> Option<Action> {
             'p' => HandBack,
             'a' => ToggleAskBefore,
             'o' => OpenPr,
+            'O' => OpenRepo,
             'e' if ctx.focus == Part::Left => EditPlaybook,
             'e' => Edit,
             // `Q` queues the board's selected ticket; `q` quits

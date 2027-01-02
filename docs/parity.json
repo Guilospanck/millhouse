@@ -193,6 +193,14 @@
       "where": "web/src/lib/keymap.ts"
     },
     {
+      "action": "OpenRepo",
+      "web": "key",
+      "keys": [
+        "O"
+      ],
+      "where": "web/src/lib/keymap.ts"
+    },
+    {
       "action": "TokenDialog",
       "web": "key",
       "keys": [

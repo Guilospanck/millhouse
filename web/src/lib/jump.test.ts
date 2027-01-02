@@ -40,6 +40,7 @@ describe('commands', () => {
       'new project',
       'edit playbook',
       'toolchains for p',
+      'open the repository of p',
       'open p/T-0001',
       'edit p/T-0001',
       'queue p/T-0001',

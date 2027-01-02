@@ -153,6 +153,8 @@ pub struct App {
     pub asked_toasted: HashSet<(String, String)>,
     /// Whether the terminal window is in front, from focus events; `None` until one comes.
     pub focused: Option<bool>,
+    /// What reading an agent's turn answered last, for voice control (which takes it out).
+    pub turns: std::collections::HashMap<String, Result<crate::runner_state::Turn, (bool, String)>>,
     /// The card being dragged on the board, copied from the mouse after each mouse event.
     pub drag: Option<crate::tui::input::CardDrag>,
     /// The cell the pointer rests on (no button down), for the tip over a cut row.
@@ -224,6 +226,7 @@ impl Default for App {
             claude_warned: HashSet::new(),
             asked_toasted: HashSet::new(),
             focused: None,
+            turns: Default::default(),
             drag: None,
             hover: None,
             whole: false,

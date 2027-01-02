@@ -586,6 +586,12 @@ impl Api {
         Ok(r.handed_back)
     }
 
+    /// Whether the ticket's agent is in the middle of a turn.
+    pub async fn turn(&self, id: &str) -> Result<crate::runner_state::Turn, ApiErr> {
+        let tid = check_id(id)?;
+        self.get(&format!("{}/turn", tid.api_path())).await
+    }
+
     /// Switch the ticket's "ask before each step" on or off.
     pub async fn ask_before(&self, id: &str, on: bool) -> Result<(), ApiErr> {
         let tid = check_id(id)?;

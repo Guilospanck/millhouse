@@ -4,6 +4,7 @@
 #   just serve        build the board if needed and run the server
 #   just build        web client + release binary
 #   just check        fmt-check + lint + tests + check-go: the pre-merge gate
+#   just voice-check  voice control against the real Claude and whisper (not in the gate)
 #   just url          print the board URL (contains the token)
 #   just mcp-add      register the MCP server with Claude (millhouse mcp add)
 #   just hooks-install  scan every commit for secrets (gitleaks)
@@ -145,6 +146,16 @@ check-go:
 
 [doc("The full pre-merge gate: fmt-check, lint, test, check-go")]
 check: fmt-check lint test check-go
+
+[doc("Voice control against the real Claude and whisper, on a made-up board (needs millhouse voice setup)")]
+voice-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    dir=$(mktemp -d)
+    trap 'rm -rf "$dir"' EXIT
+    say -o "$dir/a.wav" --data-format=LEI16@16000 "Zoom the board, then open the list of keys."
+    cargo run --quiet -- voice try --file "$dir/a.wav"
+    cargo test --lib live_claude_understands -- --ignored --nocapture
 
 # ---------------------------------------------------------------------------
 # Board URL and token (the token is read from <home>/token, never stored here)
