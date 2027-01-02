@@ -213,6 +213,8 @@ export interface ProjectEntry {
   /** Null only for a project file that cannot be read (see `problem`). */
   context: Context | null
   repo_url: string | null
+  /** The web page of that repository, whatever git provider it is on. */
+  repo_page?: string
   description: string | null
   counts: StatusCounts
   problem?: string

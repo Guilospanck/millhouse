@@ -21,6 +21,7 @@ use super::pane;
 use super::reader::PAGE;
 use super::state::{App, BoardChoice};
 use super::view::{self, HitMap, overlay};
+use super::voice::Voice;
 use crate::computers::{self, Computer, Outcome, Runner, outcome_text};
 use crate::ticket::{Status, Ticket};
 use crossterm::event::{
@@ -299,6 +300,30 @@ pub fn connect(home: &Path) -> Result<Connection, String> {
         Box::pin(async move { server_token(&home).map_err(|e| e.to_string()) })
     });
     Ok(Connection::new(port, token, source))
+}
+
+/// `millhouse web` with the running binary: it starts the server when needed and keeps the
+/// token off every command line. Its last line says what went wrong.
+async fn open_web() -> Result<String, String> {
+    const LIMIT: Duration = Duration::from_secs(60);
+    let me = std::env::current_exe().map_err(|e| format!("no millhouse to run: {e}"))?;
+    let run = tokio::process::Command::new(me)
+        .arg("web")
+        .stdin(std::process::Stdio::null())
+        // it takes its page with the token away at its end, also when the app is closed
+        // before: it is not killed with it
+        .process_group(0)
+        .output();
+    let out = tokio::time::timeout(LIMIT, run)
+        .await
+        .map_err(|_| "the web page did not open in time".to_string())?
+        .map_err(|e| format!("the web page did not open: {e}"))?;
+    if out.status.success() {
+        return Ok(String::new());
+    }
+    let text = String::from_utf8_lossy(&out.stderr).into_owned();
+    let last = text.lines().rfind(|l| !l.trim().is_empty());
+    Err(clean(last.unwrap_or("the web page did not open")))
 }
 
 /// Remember whether the terminal window is in front, from its focus events.
@@ -737,12 +762,14 @@ fn spawn_job(api: Api, job: Job, tx: mpsc::Sender<Msg>) {
             | Job::StoreClaudeToken { .. }
             | Job::CheckClaudeToken { .. }
             | Job::RemoveProject { .. } => run_api_job(&api, &job).await,
-            Job::OpenLink { .. } => tokio::task::spawn_blocking(move || run_open_job(&job))
-                .await
-                .unwrap_or_else(|_| Msg::Done {
-                    kind: DoneKind::Tmux,
-                    result: Err("the open task failed".into()),
-                }),
+            Job::OpenLink { .. } | Job::OpenRepo { .. } => {
+                tokio::task::spawn_blocking(move || run_open_job(&job))
+                    .await
+                    .unwrap_or_else(|_| Msg::Done {
+                        kind: DoneKind::Tmux,
+                        result: Err("the open task failed".into()),
+                    })
+            }
             _ => tokio::task::spawn_blocking(move || run_tmux_job(&RealTmux, &job))
                 .await
                 .unwrap_or_else(|_| Msg::Done {
@@ -830,7 +857,10 @@ fn apply_msg(app: &mut App, ui: &mut Ui, m: Msg) {
             r#gen,
             call,
             result,
-        } => called(app, ui, call, result, r#gen, Instant::now()),
+        } => {
+            ui.calls = ui.calls.saturating_sub(1);
+            called(app, ui, call, result, r#gen, Instant::now())
+        }
         Msg::Fetched(f) => apply_fetched(app, f),
         Msg::Overview(v) => {
             let new = app.note_overview(v, Instant::now());
@@ -1007,18 +1037,28 @@ async fn event_loop(
     let mut loads: Vec<Loaded> = Vec::new();
     let stop = signalled();
     tokio::pin!(stop);
+    // Its own channel: `keep_results` drops what other streams queued, never an answer here.
+    let (vtx, mut vrx) = mpsc::unbounded_channel();
+    let mut voice = Voice::new(&home, vtx);
 
     let result = loop {
         tokio::select! {
             ev = async { keys.as_mut().expect("set outside the editor").next().await } => match ev {
                 Some(Ok(Event::Key(k))) => {
-                    actor.key(&mut app, &mut layout, &mut ui, k, Instant::now()).await;
+                    let now = Instant::now();
+                    if !voice.key(k, &actor, &mut app, &mut layout, &mut ui, now).await {
+                        actor.key(&mut app, &mut layout, &mut ui, k, now).await;
+                    }
                 }
                 Some(Ok(Event::Paste(s))) => {
-                    actor.paste(&mut app, &mut layout, &mut ui, &s, Instant::now()).await;
+                    if !voice.taken() {
+                        actor.paste(&mut app, &mut layout, &mut ui, &s, Instant::now()).await;
+                    }
                 }
                 Some(Ok(Event::Mouse(m))) => {
-                    actor.mouse(&mut app, &mut layout, &mut ui, m, &hits, Instant::now()).await;
+                    if !voice.mouse(&m) {
+                        actor.mouse(&mut app, &mut layout, &mut ui, m, &hits, Instant::now()).await;
+                    }
                 }
                 Some(Ok(ev)) => note_focus(&mut app, &ev),
                 Some(Err(e)) => break Err(e),
@@ -1028,14 +1068,17 @@ async fn event_loop(
                 if let Some(m) = m {
                     // Take what is already queued before drawing; loads are applied below.
                     let mut next = Some(m);
-                    for _ in 0..257 {
+                    for i in 0..257 {
                         match next.take() {
                             Some(Msg::Loaded(l)) => loads.push(*l),
                             Some(Msg::ComputerChanged { .. }) => overview_dirty = true,
                             Some(m) => apply_msg(&mut app, &mut ui, m),
                             None => break,
                         }
-                        next = rx.try_recv().ok();
+                        // the last turn takes none: nobody would apply it
+                        if i < 256 {
+                            next = rx.try_recv().ok();
+                        }
                     }
                 }
             }
@@ -1058,6 +1101,9 @@ async fn event_loop(
                     app.needs_reload = true;
                     debounce = Debounce::new(RELOAD_EVERY);
                 }
+            }
+            Some(ev) = vrx.recv() => {
+                voice.event(ev, &actor, &mut app, &mut layout, &mut ui, Instant::now()).await;
             }
             _ = tick.tick() => app.tick = app.tick.wrapping_add(1),
             _ = &mut stop => break Ok(()),
@@ -1108,8 +1154,12 @@ async fn event_loop(
         mcp_tick(&mut ui, Instant::now());
         // a box closed by a call's answer or a click: a refused playbook save may wait on it
         ui.open_pending();
+        voice
+            .pump(&actor, &mut app, &mut layout, &mut ui, Instant::now())
+            .await;
         for job in std::mem::take(&mut ui.jobs) {
             if let Job::Call { r#gen, call } = job {
+                ui.calls += 1;
                 let (api, tx) = (api_for(&call, &api, &base), tx.clone());
                 tokio::spawn(async move {
                     let result = run_call(&api, &call).await;
@@ -1137,6 +1187,8 @@ async fn event_loop(
                 _ => None,
             };
             if let Some((target, context)) = edit {
+                // the editor has the terminal: no microphone, and nobody to ask
+                voice.stop_all(&mut app, &mut ui);
                 run_edit_playbook(
                     target,
                     context,
@@ -1167,6 +1219,19 @@ async fn event_loop(
                         },
                     };
                     let _ = tx.send(m).await;
+                });
+                continue;
+            }
+            if matches!(job, Job::OpenWeb) {
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let result = open_web().await;
+                    let _ = tx
+                        .send(Msg::Done {
+                            kind: DoneKind::Tmux,
+                            result,
+                        })
+                        .await;
                 });
                 continue;
             }
@@ -1288,9 +1353,12 @@ async fn event_loop(
             let wanted = fetch_for(&mut app, &mut tried, details);
             start_fetches(&api, app.board_gen, wanted, &tx);
         }
-        auto_open_token(&app, &mut ui);
-        auto_open_image(&app, &mut ui);
-        auto_open_claude_token(&app, &mut ui);
+        // a box that opens by itself would be in the way of the spoken steps
+        if !voice.holds_boxes() {
+            auto_open_token(&app, &mut ui);
+            auto_open_image(&app, &mut ui);
+            auto_open_claude_token(&app, &mut ui);
+        }
         fetch_reader(&api, &mut ui, &tx);
         if let Err(e) = terminal.size() {
             break Err(e);
@@ -1308,6 +1376,7 @@ async fn event_loop(
                 }
                 None => hits = view::draw(f, &app, &layout),
             }
+            view::voice::draw(f, &voice, &app, Instant::now());
         });
         if let Err(e) = drawn {
             break Err(e);
@@ -1320,6 +1389,7 @@ async fn event_loop(
             }
         }
     };
+    voice.stop_all(&mut app, &mut ui);
     stop_board(&events, &mut streams);
     overview_events.abort();
     if let Some(h) = overview_fetch {

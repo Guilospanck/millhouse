@@ -889,6 +889,9 @@ pub struct RunnerStatus(
     /// How to preview and confirm a project's image flow; unset while the runner is not
     /// running.
     Arc<RwLock<Option<ImageFlow>>>,
+    /// How to read whether a ticket's agent is in a turn; unset while the runner is not
+    /// running.
+    Arc<RwLock<Option<TurnReader>>>,
 );
 
 /// The step an image flow's work is at (or ended at).
@@ -1008,6 +1011,18 @@ pub type Messenger = Arc<dyn Fn(String, Message) -> MessageFuture + Send + Sync>
 /// What a running runner does when the owner hands ticket `id`'s session back.
 pub type HandBackFuture = Pin<Box<dyn Future<Output = Result<HandBack, HandBackError>> + Send>>;
 pub type HandBacker = Arc<dyn Fn(String) -> HandBackFuture + Send + Sync>;
+/// Whether the agent of ticket `id` is in the middle of a turn, for a client that waits for
+/// its end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Turn {
+    /// Its last turn ended, or its session is closed.
+    pub idle: bool,
+    /// The size of the session's event file: it grows with every prompt and every end of a
+    /// turn, so a client can tell a turn that started after it looked.
+    pub events: u64,
+}
+pub type TurnFuture = Pin<Box<dyn Future<Output = Result<Turn, HandBackError>> + Send>>;
+pub type TurnReader = Arc<dyn Fn(String) -> TurnFuture + Send + Sync>;
 /// What a running runner does with ticket `id`'s "ask before each step" switch:
 /// `(ticket id, on)`.
 pub type AskBeforeFuture = Pin<Box<dyn Future<Output = Result<(), HandBackError>> + Send>>;
@@ -1070,6 +1085,7 @@ impl Default for RunnerStatus {
             Arc::new(watch::Sender::new(())),
             Arc::default(),
             Arc::new(RwLock::new(NO_RUN_LIMIT)),
+            Arc::default(),
             Arc::default(),
             Arc::default(),
             Arc::default(),
@@ -1474,6 +1490,7 @@ impl RunnerStatus {
         self.set_answerer(None);
         self.set_messenger(None);
         self.set_hand_backer(None);
+        self.set_turn_reader(None);
         self.set_ask_before_setter(None);
         self.set_sessioner(None);
         self.set_pane_imager(None);
@@ -1515,6 +1532,17 @@ impl RunnerStatus {
     /// running.
     pub fn hand_backer(&self) -> Option<HandBacker> {
         self.11.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Set (or clear) the function that reads whether an agent is in a turn.
+    pub fn set_turn_reader(&self, t: Option<TurnReader>) {
+        *self.21.write().unwrap_or_else(|e| e.into_inner()) = t;
+    }
+
+    /// The function that reads whether an agent is in a turn; `None` while the runner is not
+    /// running.
+    pub fn turn_reader(&self) -> Option<TurnReader> {
+        self.21.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Set (or clear) the function that sets a ticket's "ask before each step" switch.

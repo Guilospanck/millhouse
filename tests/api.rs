@@ -1580,6 +1580,31 @@ async fn next_endpoint_hands_back_and_refuses_without_a_session() {
 }
 
 #[tokio::test]
+async fn turn_endpoint_says_whether_the_agent_works() {
+    use millhouse::runner::HandBackError;
+    let (a, status) = app_with_runner();
+    let id = mk_titled(&a, "t");
+    let turn = |id: &str| req("GET", &format!("/api/tickets/{id}/turn"), Body::empty());
+    let (s, _) = send_json(&a.app, turn(&id)).await;
+    assert_eq!(s, StatusCode::CONFLICT, "no runner reads it");
+    status.set_turn_reader(Some(std::sync::Arc::new(|_| {
+        Box::pin(async {
+            Ok(millhouse::runner_state::Turn {
+                idle: true,
+                events: 7,
+            })
+        })
+    })));
+    let (s, v) = send_json(&a.app, turn(&id)).await;
+    assert_eq!((s, v), (StatusCode::OK, json!({"idle": true, "events": 7})));
+    status.set_turn_reader(Some(std::sync::Arc::new(|_| {
+        Box::pin(async { Err(HandBackError::NoSession) })
+    })));
+    let (s, _) = send_json(&a.app, turn(&id)).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
 async fn terminal_post_maps_sessioner_errors() {
     let (a, status) = app_with_runner();
     let terminal = |id: &str| {

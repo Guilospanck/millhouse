@@ -415,6 +415,9 @@ pub struct ProjectEntry {
     /// `None` only for a project file that cannot be read (see `problem`).
     pub context: Option<Context>,
     pub repo_url: Option<String>,
+    /// The web page of that repository.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo_page: Option<String>,
     pub description: Option<String>,
     pub counts: StatusCounts,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -512,6 +515,7 @@ fn file_entry(
         image: f.image,
         image_work: None,
         github_token: token_info(repo_url.as_deref()),
+        repo_page: repo_url.as_deref().and_then(crate::repo_page::repo_page),
         repo_url,
         description: f.description,
         counts,
@@ -550,6 +554,7 @@ pub fn list(
             Err(problem) => ProjectEntry {
                 context: None,
                 repo_url: None,
+                repo_page: None,
                 description: None,
                 counts: c,
                 problem: Some(problem),

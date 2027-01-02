@@ -26,6 +26,7 @@ use super::toolchains_box::{Phase as ToolchainsPhase, ToolchainsBox};
 use super::view::{Hit, HitMap, project_names};
 use crate::computers::Computer;
 use crate::playbooks::PlaybookView;
+use crate::runner_state::Turn;
 use crate::store::{NewTicket, TicketPatch};
 use crate::ticket::{Context, Status, Ticket};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
@@ -63,6 +64,7 @@ pub fn acts_on_board(a: &Action) -> bool {
             | Action::HandBack
             | Action::ToggleAskBefore
             | Action::OpenPr
+            | Action::OpenRepo
             | Action::Shell
             | Action::TokenDialog
             | Action::ProjectToken
@@ -129,6 +131,8 @@ pub trait ApiLike {
     /// `typed` or `cleared`.
     async fn hand_back(&self, id: &str) -> Result<String, ApiErr>;
     async fn ask_before(&self, id: &str, on: bool) -> Result<(), ApiErr>;
+    /// Whether the ticket's agent is in the middle of a turn.
+    async fn turn(&self, id: &str) -> Result<Turn, ApiErr>;
     /// Upload an image pasted into the session; its path in the sandbox.
     async fn pane_image(&self, id: &str, image: &[u8]) -> Result<String, ApiErr>;
     async fn playbook(&self, project: &str) -> Result<PlaybookView, ApiErr>;
@@ -228,6 +232,9 @@ impl ApiLike for Api {
     }
     async fn hand_back(&self, id: &str) -> Result<String, ApiErr> {
         Api::hand_back(self, id).await
+    }
+    async fn turn(&self, id: &str) -> Result<Turn, ApiErr> {
+        Api::turn(self, id).await
     }
     async fn ask_before(&self, id: &str, on: bool) -> Result<(), ApiErr> {
         Api::ask_before(self, id, on).await
@@ -347,6 +354,8 @@ pub struct Ui {
     /// A refused playbook save that came back while another box was open: it opens when
     /// that box closes, so neither the typing in the box nor the edited playbook is lost.
     pub pending_playbook: Option<Overlay>,
+    /// Requests to the board's server ([`Job::Call`]) that have not come back.
+    pub calls: usize,
 }
 
 impl Ui {
@@ -388,6 +397,8 @@ pub enum Job {
     },
     /// `serve --detach` on the named computer (the board's).
     StartServer { computer: String },
+    /// The web page of this computer's board, in the browser (`millhouse web`).
+    OpenWeb,
     /// A command of the MCP panel on the named computer.
     Mcp { computer: String, what: McpWhat },
     /// `ctrl-v` in the session: an image on the clipboard goes up to the ticket's share and
@@ -421,6 +432,10 @@ pub enum Job {
     RemoveComputer { name: String },
     /// `o` in the token dialog: open GitHub's token page in the browser.
     OpenLink { url: String },
+    /// `O`: open the page of a project's repository, made by [`repo_page`].
+    ///
+    /// [`repo_page`]: crate::repo_page::repo_page
+    OpenRepo { url: String },
     /// `e` on a project: its playbook in the owner's editor, with the text a
     /// [`Call::PlaybookText`] fetched or the text of a refused save. The UI loop runs it
     /// inline (it owns the terminal while the editor runs). The save goes to `computer`,
@@ -447,6 +462,10 @@ pub enum Job {
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum Call {
+    /// Whether the agent of ticket `id` is in the middle of a turn.
+    Turn {
+        id: String,
+    },
     Answer {
         id: String,
         text: String,
@@ -543,6 +562,7 @@ pub enum Call {
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum CallOk {
+    Turn(Turn),
     Ticket(Ticket),
     Value(Value),
     Text(String),
@@ -565,6 +585,7 @@ pub async fn run_call<A: ApiLike>(api: &A, call: &Call) -> Result<CallOk, ApiErr
         Call::Create { new, .. } => api.create(new).await.map(CallOk::Ticket),
         Call::Move { ticket, to } => run_move(api, ticket, *to).await.map(CallOk::Ticket),
         Call::HandBack { id } => api.hand_back(id).await.map(CallOk::Text),
+        Call::Turn { id } => api.turn(id).await.map(CallOk::Turn),
         Call::AskBefore { id, on } => api.ask_before(id, *on).await.map(|()| CallOk::Unit),
         Call::RemovalPreview { project } => api.removal_preview(project).await.map(CallOk::Value),
         Call::Toolchains { project } => api.toolchains(project).await.map(CallOk::Value),
@@ -625,7 +646,7 @@ pub fn reachable_computers(app: &App) -> Vec<String> {
 }
 
 /// Ask for a call to the board's server; the UI loop runs it in a task.
-fn ask(app: &App, ui: &mut Ui, call: Call) {
+pub(crate) fn ask(app: &App, ui: &mut Ui, call: Call) {
     ui.jobs.push(Job::Call {
         r#gen: app.board_gen,
         call,
@@ -674,12 +695,27 @@ pub fn called(
         );
     }
     if r#gen != app.board_gen {
-        if let Err(e) = result {
+        if let Err(e) = result
+            && !matches!(call, Call::Turn { .. })
+        {
             app.set_flash(clean(&e.message), now);
         }
         return;
     }
     match (call, result) {
+        (Call::Turn { id }, r) => {
+            let r = match r {
+                Ok(CallOk::Turn(t)) => Ok(t),
+                Ok(_) => return,
+                // a server from before this was asked of it
+                Err(e) if matches!(e.status, Some(404 | 405)) => {
+                    Err((true, "its server is older than this app; restart it".into()))
+                }
+                // true: asking again does not help
+                Err(e) => Err((false, e.message)),
+            };
+            app.turns.insert(id, r);
+        }
         (Call::Answer { id, .. }, r) => {
             let mine = |ui: &Ui| matches!(&ui.overlay, Some(Overlay::Answer(b)) if b.sending && b.ticket == id);
             match r {
@@ -1259,25 +1295,42 @@ fn token_summary(r: &Value) -> String {
     text
 }
 
-/// Run a [`Job::OpenLink`] (blocking: call it off the UI loop): `open <url>`, for GitHub's
-/// own pages only.
+/// Whether this computer can open a page in a browser: a Mac, or Linux with a desktop.
+pub(crate) fn opens_links() -> bool {
+    let set = |v: &str| std::env::var_os(v).is_some_and(|v| !v.is_empty());
+    cfg!(target_os = "macos")
+        || cfg!(target_os = "linux") && (set("DISPLAY") || set("WAYLAND_DISPLAY"))
+}
+
+/// Run a [`Job::OpenLink`] (GitHub's own pages only) or [`Job::OpenRepo`] (blocking: call it
+/// off the UI loop): `open <url>`, on Linux `xdg-open <url>`.
 pub fn run_open_job(job: &Job) -> Msg {
-    let result = match job {
-        Job::OpenLink { url } if url.starts_with("https://github.com/") => {
-            std::process::Command::new("open")
-                .arg(url)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .map_err(|e| format!("could not open the page: {e}"))
-                .and_then(|st| {
-                    st.success()
-                        .then(String::new)
-                        .ok_or_else(|| "could not open the page".to_string())
-                })
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let page = match job {
+        Job::OpenLink { url } => url.starts_with("https://github.com/").then_some(url),
+        Job::OpenRepo { url } => {
+            (crate::repo_page::repo_page(url).as_ref() == Some(url)).then_some(url)
         }
-        _ => Err("not a GitHub link".into()),
+        _ => None,
+    };
+    let result = match page {
+        Some(url) => std::process::Command::new(opener)
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map_err(|e| format!("could not open the page: {e}"))
+            .and_then(|st| {
+                st.success()
+                    .then(String::new)
+                    .ok_or_else(|| "could not open the page".to_string())
+            }),
+        None => Err("not a page that is opened from here".into()),
     };
     Msg::Done {
         kind: DoneKind::Tmux,
@@ -1298,6 +1351,7 @@ pub fn run_tmux_job<T: Tmux>(tmux: &T, job: &Job) -> Msg {
         Job::Project { .. }
         | Job::RefreshAgents { .. }
         | Job::StartServer { .. }
+        | Job::OpenWeb
         | Job::PanePaste { .. }
         | Job::StoreToken { .. }
         | Job::StoreClaudeToken { .. }
@@ -1305,6 +1359,7 @@ pub fn run_tmux_job<T: Tmux>(tmux: &T, job: &Job) -> Msg {
         | Job::Copy { .. }
         | Job::RemoveProject { .. }
         | Job::OpenLink { .. }
+        | Job::OpenRepo { .. }
         | Job::EditPlaybook { .. }
         | Job::EditContext { .. }
         | Job::AddComputer { .. }
@@ -1589,6 +1644,12 @@ fn start_server(app: &mut App, ui: &mut Ui, now: Instant) {
     app.set_flash("starting server...", now);
 }
 
+/// The web page of this computer's board, in the browser.
+pub(crate) fn open_web(app: &mut App, ui: &mut Ui, now: Instant) {
+    ui.jobs.push(Job::OpenWeb);
+    app.set_flash("opening the web page...", now);
+}
+
 pub struct Actor<A> {
     pub api: A,
 }
@@ -1712,6 +1773,29 @@ fn open_link(app: &mut App, ui: &mut Ui, link: &str, opening: &str, mac: bool, n
         app.set_flash(opening.to_string(), now);
     } else {
         app.set_flash(link.to_string(), now);
+    }
+}
+
+/// Open the page of the repository of `project`, on whatever provider it is; where no
+/// browser can be opened, flash its address.
+pub(crate) fn open_repo(app: &mut App, ui: &mut Ui, project: &str, can: bool, now: Instant) {
+    let url = app
+        .projects
+        .iter()
+        .find(|p| p.get("name").and_then(Value::as_str) == Some(project))
+        .and_then(|p| p.get("repo_url"))
+        .and_then(Value::as_str);
+    match url.map(crate::repo_page::repo_page) {
+        Some(Some(url)) if can => {
+            app.set_flash(format!("opening {url}..."), now);
+            ui.jobs.push(Job::OpenRepo { url });
+        }
+        Some(Some(url)) => app.set_flash(url, now),
+        Some(None) => app.set_flash(
+            format!("the repository of {project} has no web page that is known"),
+            now,
+        ),
+        None => app.set_flash(format!("no repository is known for {project}"), now),
     }
 }
 
@@ -2168,11 +2252,24 @@ impl<A: ApiLike> Actor<A> {
                             ui,
                             url,
                             &format!("opening PR #{n}..."),
-                            cfg!(target_os = "macos"),
+                            opens_links(),
                             now,
                         );
                     }
                     None => app.set_flash(format!("{} has no pull request", t.id), now),
+                }
+            }
+            Action::OpenRepo => {
+                // the project in view: the agent's in the agents view, else the selected one
+                let of = |t: Option<Ticket>| t.and_then(|t| t.project);
+                let project = if zoomed_live {
+                    of(shell_ticket(app, true)).or_else(|| app.project.clone())
+                } else {
+                    app.project.clone().or_else(|| of(shell_ticket(app, false)))
+                };
+                match project {
+                    Some(p) => open_repo(app, ui, &p, opens_links(), now),
+                    None => app.set_flash("no project selected", now),
                 }
             }
             Action::Shell => {
@@ -2268,6 +2365,8 @@ impl<A: ApiLike> Actor<A> {
                 if !layout.visible(Part::Details) {
                     layout.toggle(Part::Details);
                 }
+                // the ticket's, also when the projects part was used last
+                app.focus_changed(Part::Board);
                 layout.focus = Part::Details;
                 if layout.zoom.is_some() {
                     layout.zoom = Some(Part::Details);
@@ -2445,7 +2544,7 @@ pub(crate) fn store(app: &mut App, new: Ticket) {
 /// Lines the wheel moves the agents list.
 const WHEEL_LINES: usize = 3;
 
-fn save_layout(app: &mut App, layout: &Layout, ui: &Ui, now: Instant) {
+pub(crate) fn save_layout(app: &mut App, layout: &Layout, ui: &Ui, now: Instant) {
     if let Some(home) = &ui.home
         && layout.save(home).is_err()
     {
@@ -2523,10 +2622,7 @@ fn click(app: &mut App, layout: &mut Layout, ui: &mut Ui, h: Hit, now: Instant) 
                         focus_if_shown(layout, Part::Board);
                     }
                     Target::Project(p) => {
-                        app.project = Some(p);
-                        app.ticket = None;
-                        app.agent_sel = None;
-                        app.details_scroll = 0;
+                        select::choose_project(app, p);
                         focus_if_shown(layout, Part::Left);
                     }
                     Target::Remote { computer, ticket } => {

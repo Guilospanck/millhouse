@@ -352,7 +352,7 @@ pub enum ProjectField {
     Toolchains,
 }
 
-const PROJECT_FIELDS: [ProjectField; 8] = [
+pub const PROJECT_FIELDS: [ProjectField; 8] = [
     ProjectField::Computer,
     ProjectField::Name,
     ProjectField::Context,
@@ -502,6 +502,12 @@ impl ProjectForm {
     /// Takes the server's contexts; fills the clone URL when the picked context needs one.
     pub fn set_known(&mut self, k: ContextsKnown) {
         self.known = Some(k);
+        self.prefill_template();
+    }
+
+    /// Picks a context, as its keys do.
+    pub fn set_context(&mut self, c: Context) {
+        self.context = c;
         self.prefill_template();
     }
 
@@ -682,6 +688,7 @@ pub enum JumpCmd {
     Unzoom,
     LayoutReset,
     StartServer,
+    OpenWeb,
     Mcp,
     /// What a key does, run as if the key was pressed.
     Act(JumpAct),
@@ -700,6 +707,7 @@ pub enum JumpAct {
     MoveLeft,
     MoveRight,
     OpenPr,
+    OpenRepo,
     NextNeedsYou,
     EnterSession,
     HandBack,
@@ -730,6 +738,7 @@ impl JumpAct {
             JumpAct::MoveLeft => Action::MoveCard(Dir::Left),
             JumpAct::MoveRight => Action::MoveCard(Dir::Right),
             JumpAct::OpenPr => Action::OpenPr,
+            JumpAct::OpenRepo => Action::OpenRepo,
             JumpAct::NextNeedsYou => Action::NextNeedsYou,
             JumpAct::EnterSession => Action::EnterSession,
             JumpAct::HandBack => Action::HandBack,
@@ -913,6 +922,12 @@ pub fn commands(app: &App, layout: &Layout) -> Vec<(Section, String, JumpCmd)> {
             format!("toolchains for {p}"),
             JumpAct::Toolchains,
         );
+        act(
+            &mut v,
+            Section::Project,
+            format!("open the repository of {p}"),
+            JumpAct::OpenRepo,
+        );
     }
     if let Some(p) = app.project.as_deref()
         && super::token_box::TokenBox::for_project(app, p).is_some()
@@ -1050,6 +1065,11 @@ pub fn commands(app: &App, layout: &Layout) -> Vec<(Section, String, JumpCmd)> {
         Section::Millhouse,
         "start server".into(),
         JumpCmd::StartServer,
+    ));
+    v.push((
+        Section::Millhouse,
+        "open the web page".into(),
+        JumpCmd::OpenWeb,
     ));
     v.push((Section::Millhouse, "mcp".into(), JumpCmd::Mcp));
     act(

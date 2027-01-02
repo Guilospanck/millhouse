@@ -200,6 +200,16 @@ pub fn choose(app: &mut App, c: BoardChoice) {
     }
 }
 
+/// Show project `name` of the board's computer, also when the board showed every project.
+pub fn choose_project(app: &mut App, name: String) {
+    let c = BoardChoice {
+        computer: app.computer.clone(),
+        project: Some(name),
+        ticket: None,
+    };
+    choose(app, c);
+}
+
 /// Show computer `name` whole: the board shows every project of it. Already shown whole,
 /// the selection stays.
 pub fn choose_computer(app: &mut App, name: &str) {

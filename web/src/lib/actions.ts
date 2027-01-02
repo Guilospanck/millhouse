@@ -33,4 +33,10 @@ export const askBeforeText = (on: boolean): string => `ask before each step: ${o
 
 export const prOpening = (url: string): string => `opening PR #${url.split('/').at(-1)}...`
 
+/** What `O` opens for project `name`: its repository's page, or why not. */
+export function repoPage(name: string, projects: { name: string; repo_page?: string }[]): { url: string } | { why: string } {
+  const url = projects.find((p) => p.name === name)?.repo_page
+  return url && /^https?:\/\//.test(url) ? { url } : { why: `no repository page is known for ${name}` }
+}
+
 export const NO_PR = (id: string): string => `${id} has no pull request`

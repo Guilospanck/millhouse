@@ -44,6 +44,27 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum VoiceCmd {
+    /// Install what voice control needs: whisper.cpp and the speech model.
+    Setup {
+        /// Do not ask before installing and downloading.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Show what is there and what is missing.
+    Status,
+    /// Listen once and print what would be done. Nothing is run.
+    Try {
+        /// Read this WAV file (16 kHz) in place of the microphone.
+        #[arg(long, value_name = "PATH", conflicts_with = "text")]
+        file: Option<PathBuf>,
+        /// Take this text in place of speech.
+        #[arg(long)]
+        text: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum Command {
     /// Serve the board, its API and the MCP endpoint on 127.0.0.1.
     Serve {
@@ -114,6 +135,11 @@ enum Command {
         /// Show only this agent: 0 is the main agent, 1 the first sub-agent, and so on.
         #[arg(long)]
         agent: Option<usize>,
+    },
+    /// Voice control of the terminal app: set it up, or try what it understands.
+    Voice {
+        #[command(subcommand)]
+        command: VoiceCmd,
     },
     /// Registration and state of the MCP server (`status`, `add`, `remove`, `headers`).
     Mcp {
@@ -318,6 +344,7 @@ fn need_of(c: Option<&Command>) -> Option<Need> {
         Some(
             Command::Serve { detached: true, .. }
             | Command::Setup { .. }
+            | Command::Voice { .. }
             | Command::Stop
             | Command::Reset { .. }
             | Command::Playbook { .. }
@@ -618,12 +645,16 @@ fn open_script(link: &str) -> String {
     format!("open location \"{link}\"\n")
 }
 
-/// Open `link` in the default browser. The link carries the board token, so it goes to
-/// `osascript` on stdin, never as an argument (other users can read command lines).
+const NO_BROWSER: &str = "could not open a browser without putting the token on a command line; run: millhouse web --print";
+
+/// Open `link` in the default browser. The link carries the board token, so it never is an
+/// argument (other users can read command lines): on macOS it goes to `osascript` on stdin,
+/// elsewhere into a page only the owner can read, which `xdg-open` opens and which leads on.
 fn open_in_browser(link: &str) -> Result<(), String> {
-    const NO: &str = "could not open a browser without putting the token on a command line; run: millhouse web --print";
     if !cfg!(target_os = "macos") {
-        return Err(NO.into());
+        // not in a hidden folder: a browser installed as a snap cannot read those
+        let dir = std::env::var_os("HOME").ok_or(NO_BROWSER)?;
+        return open_page(link, Path::new(&dir), "xdg-open", PAGE_STAYS);
     }
     match millhouse::exec::run_limited_stdin(
         "osascript",
@@ -632,8 +663,47 @@ fn open_in_browser(link: &str) -> Result<(), String> {
         Duration::from_secs(10),
     ) {
         Ok(c) if c.code == Some(0) && !c.timed_out => Ok(()),
-        _ => Err(NO.into()),
+        _ => Err(NO_BROWSER.into()),
     }
+}
+
+/// How long the page that leads to the board is there for the browser to read.
+const PAGE_STAYS: Duration = Duration::from_secs(10);
+
+/// Write a page in `dir` that leads to `link`, open it with `opener`, and take it away again.
+fn open_page(link: &str, dir: &Path, opener: &str, stays: Duration) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    // readable by the owner only, and gone when this returns
+    let mut page = tempfile::Builder::new()
+        .prefix("millhouse-board-")
+        .suffix(".html")
+        .tempfile_in(dir)
+        .map_err(|e| format!("{NO_BROWSER} ({e})"))?;
+    writeln!(
+        page,
+        "<!doctype html><meta charset=utf-8><title>millhouse</title><script>location.replace(\"{link}\")</script>"
+    )
+    .and_then(|()| page.flush())
+    .map_err(|e| format!("{NO_BROWSER} ({e})"))?;
+    let mut child = Command::new(opener)
+        .arg(page.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| format!("{opener} was not found; run: millhouse web --print"))?;
+    let end = std::time::Instant::now() + stays;
+    while std::time::Instant::now() < end {
+        // some openers stay until the browser is closed: only a failure ends this early
+        if let Ok(Some(st)) = child.try_wait()
+            && !st.success()
+        {
+            return Err(NO_BROWSER.into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
 }
 
 /// Start the server when needed (a failure is printed; the board shows the server off and
@@ -818,6 +888,18 @@ async fn call_server(
         .and_then(|v| v["error"].as_str().map(str::to_string))
         .unwrap_or_else(|| format!("HTTP {code}"));
     Err(std::io::Error::other(message))
+}
+
+async fn voice(command: VoiceCmd) -> std::io::Result<ExitCode> {
+    use millhouse::voice::cli;
+    let home = config::default_home()?;
+    match command {
+        VoiceCmd::Setup { yes } => {
+            cli::setup(&home, |q| yes || ask_yes(&format!("{q} [Y/n] "))).await
+        }
+        VoiceCmd::Status => cli::status(&home),
+        VoiceCmd::Try { file, text } => cli::try_it(&home, file.as_deref(), text).await,
+    }
 }
 
 fn mcp(claude: &str, osh: &str, command: McpCmd) -> std::io::Result<ExitCode> {
@@ -1723,6 +1805,7 @@ async fn run_main() -> ExitCode {
             Ok(id) => millhouse::tui::follow::run(&id.to_string(), agent).await,
             Err(e) => Err(std::io::Error::other(e)),
         },
+        Command::Voice { command } => voice(command).await,
         Command::Mcp {
             claude,
             osh,
@@ -1756,6 +1839,41 @@ async fn run_main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    /// The token goes into a page only the owner can read, never onto a command line.
+    #[test]
+    fn the_board_opens_through_a_private_page() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let opener = d.path().join("opener");
+        let seen = d.path().join("seen");
+        let script = |end: &str| {
+            let s = format!(
+                "#!/bin/sh\n{{ ls -l \"$1\"; cat \"$1\"; echo \"arg=$1\"; }} > '{}'\n{end}\n",
+                seen.display()
+            );
+            std::fs::write(&opener, s).unwrap();
+            std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        let open = || {
+            super::open_page(
+                "http://127.0.0.1:1/#token=abc",
+                d.path(),
+                opener.to_str().unwrap(),
+                std::time::Duration::from_secs(1),
+            )
+        };
+        script("exit 0");
+        open().unwrap();
+        let s = std::fs::read_to_string(&seen).unwrap();
+        assert!(s.starts_with("-rw-------"), "{s}");
+        assert!(s.contains("location.replace(\"http://127.0.0.1:1/#token=abc\")"));
+        let arg = s.lines().last().unwrap().strip_prefix("arg=").unwrap();
+        assert!(!arg.contains("abc"), "{arg}");
+        assert!(!std::path::Path::new(arg).exists(), "the page is gone");
+        script("exit 3");
+        assert!(open().unwrap_err().contains("--print"));
+    }
+
     #[test]
     fn context_add_refuses_a_name_the_config_has_and_names_the_missing_one() {
         let have = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();

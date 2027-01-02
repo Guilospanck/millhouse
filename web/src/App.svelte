@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount, tick, untrack } from 'svelte'
   import { addComment, ApiError, getCostToday, getOverview, getRunnerStatus, getImagePreview, confirmImage, getToolchains, getUsage, handBack, listComputers, listProjects, listTickets, putToolchains, queue, refreshAgentSetup, removalPreview, removeProject, setAskBefore, setStatus, unqueue } from './lib/api'
-  import { askBeforeText, handBackText, NO_PR, NO_TOKEN_HERE, NO_TICKET_IN_LIVE, prOpening, runMove } from './lib/actions'
+  import { askBeforeText, handBackText, NO_PR, NO_TOKEN_HERE, NO_TICKET_IN_LIVE, prOpening, repoPage, runMove } from './lib/actions'
   import { agentRows, keptSession, nextTab, overviewAgentRows, selectAgent, staleSelection } from './lib/agents'
   import type { AgentRow } from './lib/agents'
   import { NO_AGENT, NOT_CONNECTED, NOT_CONNECTED_YET } from './lib/paste'
@@ -851,7 +851,7 @@
 
   /** The actions that act on the board's computer: they say it is off instead (`acts_on_board`). */
   const BOARD_ACTIONS = new Set<WebAction['name']>([
-    'Open', 'NewTicket', 'NewProject', 'RefreshAgents', 'RemoveProject', 'Toolchains', 'MoveCard', 'Edit', 'EditPlaybook', 'Queue', 'Unqueue', 'EnterSession', 'HandBack', 'ToggleAskBefore', 'OpenPr', 'TokenDialog', 'ClaudeToken', 'Contexts', 'Search',
+    'Open', 'NewTicket', 'NewProject', 'RefreshAgents', 'RemoveProject', 'Toolchains', 'MoveCard', 'Edit', 'EditPlaybook', 'Queue', 'Unqueue', 'EnterSession', 'HandBack', 'ToggleAskBefore', 'OpenPr', 'OpenRepo', 'TokenDialog', 'ClaudeToken', 'Contexts', 'Search',
   ])
 
   async function perform(a: WebAction) {
@@ -959,6 +959,15 @@
         flash(prOpening(url))
         break
       }
+      case 'OpenRepo': {
+        const name = projectFilter ?? keyed?.project
+        if (!name) return flash(NO_PROJECT)
+        const r = repoPage(name, projects)
+        if ('why' in r) return flash(r.why)
+        window.open(r.url, '_blank', 'noopener,noreferrer')
+        flash(`opening ${r.url}...`)
+        break
+      }
       case 'FocusPart': {
         // A zoomed part is alone on screen.
         if (zoom !== null) break
@@ -1048,6 +1057,7 @@
     MoveLeft: { name: 'MoveCard', dir: 'left' },
     MoveRight: { name: 'MoveCard', dir: 'right' },
     OpenPr: { name: 'OpenPr' },
+    OpenRepo: { name: 'OpenRepo' },
     NextNeedsYou: { name: 'NextNeedsYou' },
     EnterSession: { name: 'EnterSession' },
     HandBack: { name: 'HandBack' },

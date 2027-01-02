@@ -26,6 +26,7 @@ export type ActionName =
   | 'HandBack'
   | 'ToggleAskBefore'
   | 'OpenPr'
+  | 'OpenRepo'
   | 'TokenDialog'
   | 'ClaudeToken'
   | 'Search'
@@ -94,6 +95,7 @@ export const BINDINGS: Binding[] = [
   { key: 'p', action: { name: 'HandBack' } },
   { key: 'a', action: { name: 'ToggleAskBefore' } },
   { key: 'o', action: { name: 'OpenPr' } },
+  { key: 'O', action: { name: 'OpenRepo' } },
   { key: 't', action: { name: 'TokenDialog' }, token: true },
   { key: 'A', action: { name: 'ClaudeToken' } },
   { key: '/', action: { name: 'Search' } },
@@ -261,6 +263,7 @@ export const KEY_HELP: HelpRow[] = [
   },
   { label: 'e', keys: ['e'], text: 'edit the ticket; on a project, its playbook' },
   { label: 'o', keys: ['o'], text: "open the ticket's pull request in the browser" },
+  { label: 'O', keys: ['O'], text: "open the project's repository page in the browser" },
   { label: 'Q', keys: ['Q'], text: 'queue the selected ticket (on the board)' },
   { label: 'u', keys: ['u'], text: 'unqueue the ticket' },
   {

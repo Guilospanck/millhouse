@@ -10204,6 +10204,25 @@ mod messages {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_turn_is_read_without_touching_the_session() {
+        let env = setup(1);
+        let id = in_review_busy(&env).await;
+        let busy = env.runner.turn(&id).await.unwrap();
+        assert!(!busy.idle);
+        env.fake.sim().emit(&id, stop_line());
+        let idle = env.runner.turn(&id).await.unwrap();
+        assert!(idle.idle && idle.events > busy.events, "{idle:?} {busy:?}");
+        assert_eq!(env.fake.sim().typed(&id), ["hello"]);
+        env.store
+            .set_status(&id, Status::Done, None, "owner")
+            .unwrap();
+        assert_eq!(
+            env.runner.turn(&id).await,
+            Err(millhouse::runner::HandBackError::Done)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_run_starting_after_a_typer_paste_types_nothing_into_that_stop() {
         let env = setup(1);
         let id = in_review_busy(&env).await;
