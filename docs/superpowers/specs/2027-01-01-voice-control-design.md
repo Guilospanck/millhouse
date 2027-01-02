@@ -154,7 +154,9 @@ It goes away 6 s after the last step; an answer stays until the next key or utte
 - `millhouse voice status` says what is there and what is missing.
 - `millhouse voice try [--file x.wav]` records (or reads) one utterance and prints the transcript and the steps without running them.
 - Pressing the key without setup shows `voice is not set up: run millhouse voice setup`.
-- It is not a step of the guided setup: voice is optional.
+- It is the second optional step of the guided setup (since 0.3.0): the step says what is missing and what is heard and sent, `y` runs `millhouse voice setup --yes` in the pane, `s` skips it.
+- After an upgrade (setup done, no record of this step) plain `millhouse` opens the guided setup at this step only: nothing else is checked again, a skip goes straight to the board, and it is not asked again. Not over ssh. When nothing is missing the step is only recorded.
+- On Linux the setup also installs a recording program and `libgomp` (Ubuntu, Debian and openSUSE lack it at first, and whisper.cpp's build does not start without it) with the system's package manager, before the downloads, so that the password is asked for at once.
 
 Settings, all optional:
 

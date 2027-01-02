@@ -66,8 +66,9 @@ $macos$linux
       millhouse runs ticket work in oh-my-openshell (osh) sandboxes; Homebrew
       installed the osh program. Run \`millhouse\`: it walks you through setup
       (osh setup, osh's MCP server, Claude Code (installed when missing), the Claude
-      token from \`claude setup-token\`, run in its own pane, the server), then opens
-      the board.
+      token from \`claude setup-token\`, run in its own pane, the server), offers
+      voice control (optional: it installs whisper.cpp and a speech model), then opens
+      the board. After an upgrade, \`millhouse\` offers voice control once.
     EOS
   end
 

@@ -106,6 +106,8 @@ pub enum PaneJob {
     /// `claude setup-token`: the owner signs in and copies the token it prints. millhouse
     /// never reads the token from the pane; the owner pastes it into the field.
     SetupToken,
+    /// `millhouse voice setup`.
+    SetUpVoice,
 }
 
 impl PaneJob {
@@ -115,6 +117,7 @@ impl PaneJob {
             PaneJob::InstallOsh | PaneJob::UpgradeOsh | PaneJob::OshSetup => StepId::OshSandboxes,
             PaneJob::InstallClaude => StepId::ClaudeCode,
             PaneJob::SetupToken => StepId::ClaudeAgents,
+            PaneJob::SetUpVoice => StepId::Voice,
         }
     }
 
@@ -126,6 +129,7 @@ impl PaneJob {
             PaneJob::OshSetup => "osh setup",
             PaneJob::InstallClaude => "Claude Code install",
             PaneJob::SetupToken => "claude setup-token",
+            PaneJob::SetUpVoice => "voice setup",
         }
     }
 }
@@ -165,6 +169,11 @@ pub struct Guided {
     pub help: bool,
     pub quit_armed: bool,
     pub then: Then,
+    /// Only voice control is on offer, to an owner whose setup is done: nothing else is
+    /// checked, and a skip goes straight on.
+    pub offer: bool,
+    /// The owner is at another computer, where the microphone is too.
+    pub ssh: bool,
     pub port: u16,
     pub tz: UtcOffset,
     pub tick: usize,
@@ -192,10 +201,13 @@ impl Guided {
     ) -> (Guided, Vec<Effect>) {
         let mut views = BTreeMap::new();
         let mut effects = Vec::new();
+        let offer = start == Some(StepId::Voice);
         for id in StepId::ALL {
             let view = match state.steps.get(&id) {
                 Some(StepResult::Passed { .. }) => {
-                    effects.push(Effect::Run(id, Job::Verify));
+                    if !offer {
+                        effects.push(Effect::Run(id, Job::Verify));
+                    }
                     StepView::Passed { note: None }
                 }
                 Some(StepResult::Failed { at, error, ran }) => StepView::Failed {
@@ -225,6 +237,8 @@ impl Guided {
             help: false,
             quit_armed: false,
             then,
+            offer,
+            ssh: false,
             port,
             tz: local_offset(LOCAL_OFFSET.get().copied(), || {
                 UtcOffset::current_local_offset().ok()
@@ -237,29 +251,39 @@ impl Guided {
             None => g.next_row(),
         };
         g.shown = g.current;
+        effects.extend(g.arrive());
         (g, effects)
     }
 
-    /// The first required step not passed, else the optional one when neither passed nor
+    /// The first required step not passed, else the first optional one neither passed nor
     /// skipped, else done.
     fn next_row(&self) -> Row {
+        if self.offer {
+            return Row::Done;
+        }
         let passed = |s: StepId| matches!(self.views.get(&s), Some(StepView::Passed { .. }));
         if let Some(s) = StepId::REQUIRED.iter().find(|s| !passed(**s)) {
             return Row::Step(*s);
         }
-        let skipped = matches!(
-            self.views.get(&StepId::ConnectClaude),
-            Some(StepView::Skipped)
-        );
-        if !passed(StepId::ConnectClaude) && !skipped {
-            return Row::Step(StepId::ConnectClaude);
-        }
-        Row::Done
+        StepId::OPTIONAL
+            .into_iter()
+            .find(|s| !passed(*s) && *self.view(*s) != StepView::Skipped)
+            .map_or(Row::Done, Row::Step)
     }
 
-    fn advance(&mut self) {
+    fn advance(&mut self) -> Vec<Effect> {
         self.current = self.next_row();
         self.shown = self.current;
+        self.arrive()
+    }
+
+    /// Voice control says at once what it lacks, or passes: its check changes nothing.
+    fn arrive(&mut self) -> Vec<Effect> {
+        if self.current == Row::Step(StepId::Voice) && *self.view(StepId::Voice) == StepView::NotYet
+        {
+            return self.act(StepId::Voice);
+        }
+        Vec::new()
     }
 
     /// The step's view; `NotYet` for a step missing from the map (`new` puts every step in).
@@ -299,7 +323,7 @@ impl Guided {
                 self.views.insert(step, StepView::Passed { note });
                 if job != Job::Verify {
                     fx.push(Effect::Record(step, Some(StepResult::Passed { at: now })));
-                    self.advance();
+                    fx.extend(self.advance());
                 }
             }
             Outcome::NeedsYou(n) => {
@@ -394,7 +418,10 @@ impl Guided {
         self.last_exit = Some((job, code));
         let check = match job {
             PaneJob::OshSetup => Job::AfterPane,
-            PaneJob::InstallOsh | PaneJob::UpgradeOsh | PaneJob::InstallClaude => Job::AfterInstall,
+            PaneJob::InstallOsh
+            | PaneJob::UpgradeOsh
+            | PaneJob::InstallClaude
+            | PaneJob::SetUpVoice => Job::AfterInstall,
             PaneJob::SetupToken => {
                 // The field opens for the token the owner copies from the pane; a failed or
                 // stopped run printed none (the screen says how it ended).
@@ -495,6 +522,8 @@ impl Guided {
         }
         match k.code {
             KeyCode::Char('?') => self.help = true,
+            // "not now": the board opens, and it is not asked at every start
+            KeyCode::Char('q') | KeyCode::Esc if self.offers_now() => return self.skip(now),
             KeyCode::Char('q') => {
                 if self.pane_running && !self.quit_armed {
                     self.quit_armed = true;
@@ -533,6 +562,10 @@ impl Guided {
     }
 
     fn enter(&mut self) -> Vec<Effect> {
+        if let Some(s) = self.skipped_before() {
+            self.current = self.shown;
+            return self.act(s);
+        }
         if self.shown != self.current {
             self.shown = self.current;
             return Vec::new();
@@ -569,6 +602,27 @@ impl Guided {
             StepView::NeedsYou(_) => self.act(step),
             _ => Vec::new(),
         }
+    }
+
+    /// Skipped voice control on show, when everything else is done: `enter` takes it up again.
+    fn skipped_before(&self) -> Option<StepId> {
+        match self.shown {
+            Row::Step(s @ StepId::Voice)
+                if self.current == Row::Done && *self.view(s) == StepView::Skipped =>
+            {
+                Some(s)
+            }
+            _ => None,
+        }
+    }
+
+    /// Voice control is on offer, and nothing runs for it.
+    pub fn offers_now(&self) -> bool {
+        self.offer
+            && !self.pane_running
+            && self.shown == self.current
+            && self.current == Row::Step(StepId::Voice)
+            && !self.running()
     }
 
     fn act(&mut self, step: StepId) -> Vec<Effect> {
@@ -626,6 +680,7 @@ impl Guided {
             StepView::NeedsYou(NeedsYou::UpgradeOsh { .. }) => PaneJob::UpgradeOsh,
             StepView::NeedsYou(NeedsYou::InstallClaude { .. }) => PaneJob::InstallClaude,
             StepView::NeedsYou(NeedsYou::ClaudeToken { .. }) => PaneJob::SetupToken,
+            StepView::NeedsYou(NeedsYou::SetUpVoice { .. }) => PaneJob::SetUpVoice,
             _ => return Vec::new(),
         };
         if self.pane_running {
@@ -641,19 +696,22 @@ impl Guided {
             self.flash = Some(self.pane_still_runs());
             return Vec::new();
         }
-        if self.current != Row::Step(StepId::ConnectClaude)
-            || self.shown != self.current
+        let Some(step) = self.current_step().filter(|s| !s.required()) else {
+            return Vec::new();
+        };
+        if self.shown != self.current
             || self.running()
-            || matches!(self.view(StepId::ConnectClaude), StepView::Passed { .. })
+            || matches!(self.view(step), StepView::Passed { .. })
         {
             return Vec::new();
         }
-        self.views.insert(StepId::ConnectClaude, StepView::Skipped);
-        self.advance();
-        vec![Effect::Record(
-            StepId::ConnectClaude,
-            Some(StepResult::Skipped { at: now }),
-        )]
+        self.views.insert(step, StepView::Skipped);
+        let mut fx = vec![Effect::Record(step, Some(StepResult::Skipped { at: now }))];
+        fx.extend(self.advance());
+        if self.offer {
+            fx.push(Effect::Finish);
+        }
+        fx
     }
 
     fn token_key(&mut self, k: KeyEvent) -> Vec<Effect> {
@@ -755,6 +813,12 @@ impl Guided {
                         ("q", "quit"),
                         ("?", "keys"),
                     ],
+                    StepView::Skipped if self.skipped_before().is_some() => vec![
+                        ("enter", "set it up"),
+                        ("j/k", "step"),
+                        ("esc", "back"),
+                        ("q", "quit"),
+                    ],
                     StepView::Running | StepView::Passed { .. } | StepView::Skipped => {
                         vec![("j/k", "step"), ("q", "quit"), ("?", "keys")]
                     }
@@ -774,6 +838,17 @@ impl Guided {
                             ("q", "quit"),
                         ]
                     }
+                    StepView::NeedsYou(NeedsYou::SetUpVoice { .. }) if self.offers_now() => vec![
+                        ("y", "set it up"),
+                        ("s", "not now, open the board"),
+                        ("r", "check again"),
+                    ],
+                    StepView::NeedsYou(NeedsYou::SetUpVoice { .. }) if !self.pane_running => vec![
+                        ("y", "set it up"),
+                        ("s", "skip, do it later"),
+                        ("r", "check again"),
+                        ("q", "quit"),
+                    ],
                     StepView::NeedsYou(NeedsYou::OldServer { pid, .. }) if !self.pane_running => {
                         let mut keys = Vec::new();
                         if pid.is_some() {

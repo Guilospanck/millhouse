@@ -1797,10 +1797,11 @@ image = \"my:img\"\n"
         // A program another test spawns at this moment holds a copy of the lock's file
         // descriptor until its `exec`; the lock is free again right after.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while server_running(&home) && std::time::Instant::now() < deadline {
+        // (free once is enough: asked again, it can be the next such program)
+        while server_running(&home) {
+            assert!(std::time::Instant::now() < deadline, "the lock stays taken");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert!(!server_running(&home));
     }
 
     #[test]

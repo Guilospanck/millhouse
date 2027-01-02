@@ -319,7 +319,7 @@ fn store_token_effect_debug_shows_no_token() {
 }
 
 #[test]
-fn s_skips_only_the_optional_step() {
+fn s_skips_only_the_optional_steps() {
     let mut g = fresh();
     g.key(code(KeyCode::Enter), NOW);
     assert!(g.key(key('s'), NOW).is_empty());
@@ -329,13 +329,75 @@ fn s_skips_only_the_optional_step() {
     assert_eq!(g.current, Row::Step(StepId::ConnectClaude));
     let at = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
     let fx = g.key(key('s'), at);
+    // voice control follows, and is checked by itself
     assert!(matches!(
         fx[..],
         [Effect::Record(
             StepId::ConnectClaude,
             Some(StepResult::Skipped { at: t })
-        )] if t == at
+        ), Effect::Run(StepId::Voice, Job::Act)] if t == at
     ));
+    assert_eq!(g.current, Row::Step(StepId::Voice));
+    g.report(StepId::Voice, Job::Act, rep(lacks_voice()), NOW);
+    let fx = g.key(key('s'), at);
+    assert!(matches!(
+        fx[..],
+        [Effect::Record(
+            StepId::Voice,
+            Some(StepResult::Skipped { .. })
+        )]
+    ));
+    assert_eq!(g.current, Row::Done);
+    // the skipped step on show is taken up again with enter
+    g.key(key('k'), NOW);
+    assert_eq!(g.shown, Row::Step(StepId::Voice));
+    assert_eq!(keys(&g)[0], ("enter", "set it up"));
+    let fx = g.key(code(KeyCode::Enter), NOW);
+    assert!(matches!(fx[..], [Effect::Run(StepId::Voice, Job::Act)]));
+    assert_eq!(g.current, Row::Step(StepId::Voice));
+}
+
+fn lacks_voice() -> Outcome {
+    Outcome::NeedsYou(NeedsYou::SetUpVoice {
+        missing: vec!["a speech model".into()],
+        with: "millhouse voice setup".into(),
+    })
+}
+
+/// After an upgrade only voice control is on offer: nothing that works is checked again, and
+/// a skip goes straight to the board.
+#[test]
+fn voice_control_on_offer_leaves_the_rest_alone() {
+    let st = state(&StepId::REQUIRED.map(|s| (s, passed())));
+    let offer = || {
+        let (mut g, fx) = Guided::new(&st, Some(StepId::Voice), Then::OpenBoard, 7878);
+        assert!(matches!(fx[..], [Effect::Run(StepId::Voice, Job::Act)]));
+        g.report(StepId::Voice, Job::Act, rep(lacks_voice()), NOW);
+        g
+    };
+    for k in [KeyCode::Char('s'), KeyCode::Char('q'), KeyCode::Esc] {
+        let mut g = offer();
+        assert_eq!(keys(&g)[1], ("s", "not now, open the board"));
+        assert!(matches!(
+            g.key(code(k), NOW)[..],
+            [
+                Effect::Record(StepId::Voice, Some(StepResult::Skipped { .. })),
+                Effect::Finish
+            ]
+        ));
+    }
+    let mut g = offer();
+    assert!(matches!(
+        g.key(key('y'), NOW)[..],
+        [Effect::RunPane(PaneJob::SetUpVoice)]
+    ));
+    g.pane_running = false;
+    g.report(
+        StepId::Voice,
+        Job::AfterInstall,
+        rep(Outcome::Passed { note: None }),
+        NOW,
+    );
     assert_eq!(g.current, Row::Done);
 }
 
@@ -390,6 +452,18 @@ fn hints_follow_the_screen() {
             ("esc", "back"),
             ("q", "quit")
         ]
+    );
+    g.key(key('s'), NOW);
+    let fx = g.report(StepId::Voice, Job::Act, rep(lacks_voice()), NOW);
+    assert_eq!(
+        keys(&g),
+        [
+            ("y", "set it up"),
+            ("s", "skip, do it later"),
+            ("r", "check again"),
+            ("q", "quit")
+        ],
+        "{fx:?}"
     );
     g.key(key('s'), NOW);
     assert_eq!(keys(&g), [("enter", "open the board"), ("q", "quit")]);

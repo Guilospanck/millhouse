@@ -182,6 +182,7 @@ impl<O: OptionsSource + Send + Sync + 'static> Loop<O> {
             }
             PaneJob::OshSetup => Ok(plain(self.env.osh_program(), "setup")),
             PaneJob::InstallClaude => Ok(self.env.claude_install.clone()),
+            PaneJob::SetUpVoice => Ok(self.env.voice_setup.clone()),
             PaneJob::SetupToken => self
                 .env
                 .claude_program()
@@ -276,6 +277,7 @@ where
 {
     let state = SetupState::load(&env.home);
     let (mut g, fx) = Guided::new(&state, start, then, env.cfg.port);
+    g.ssh = crate::setup::over_ssh();
     let (results, mut results_rx) = mpsc::unbounded_channel();
     // Room for a burst of pty output before the loop reads it.
     let (pane_tx, mut pane_rx) = mpsc::channel(256);

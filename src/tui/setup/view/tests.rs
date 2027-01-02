@@ -189,11 +189,61 @@ fn done_matches_the_mockup() {
     let mut s = state(&StepId::REQUIRED);
     s.steps
         .insert(StepId::ConnectClaude, StepResult::Skipped { at: at() });
+    s.steps
+        .insert(StepId::Voice, StepResult::Skipped { at: at() });
     let (mut g, _) = Guided::new(&s, None, Then::OpenBoard, 7878);
     g.tz = UtcOffset::UTC;
     assert_eq!(g.shown, Row::Done);
     let (b, _) = render(&g, 120, 34);
     same_as('f', &b, &[]);
+}
+
+fn screen(g: &Guided, w: u16, h: u16) -> String {
+    let (b, _) = render(g, w, h);
+    (0..h).map(|y| row(&b, y)).collect::<Vec<_>>().join("\n")
+}
+
+/// Everything it needs to say is on the smallest usual window too.
+#[test]
+fn voice_control_says_what_it_gets_and_what_it_does() {
+    let st = state(&StepId::REQUIRED);
+    let (mut g, _) = Guided::new(&st, Some(StepId::Voice), Then::OpenBoard, 7878);
+    g.views.insert(
+        StepId::Voice,
+        StepView::NeedsYou(NeedsYou::SetUpVoice {
+            missing: vec![
+                "a recording program and the library libgomp (sudo apt-get install -y pulseaudio-utils libgomp1)".into(),
+                "whisper.cpp, which turns speech into text (from github.com)".into(),
+                "a speech model (190 MB, from huggingface.co)".into(),
+            ],
+            with: "millhouse voice setup".into(),
+        }),
+    );
+    for (w, h) in [(120, 34), (80, 24)] {
+        let t = screen(&g, w, h);
+        for want in [
+            "ctrl-\\ mutes",
+            "on your Claude",
+            "190 MB",
+            "y set it up",
+            "s not now",
+            "millhouse voice setup",
+        ] {
+            assert!(t.contains(want), "{want}\n{t}");
+        }
+    }
+    g.ssh = true;
+    let t = screen(&g, 120, 34);
+    assert!(t.contains("over ssh"), "{t}");
+    g.views
+        .insert(StepId::Voice, StepView::Passed { note: None });
+    g.current = Row::Done;
+    g.shown = Row::Done;
+    let t = screen(&g, 80, 24);
+    assert!(
+        t.contains("Voice control is ready.") && t.contains("just talk"),
+        "{t}"
+    );
 }
 
 fn find(b: &Buffer, needle: &str) -> (u16, u16) {

@@ -167,7 +167,7 @@ fn draw_list(f: &mut Frame, g: &Guided, area: Rect) {
     f.render_widget(block, area);
     let selected = match g.shown {
         Row::Welcome => StepId::OshSandboxes,
-        Row::Done => StepId::ConnectClaude,
+        Row::Done => StepId::Voice,
         Row::Step(s) => s,
     };
     let mut lines = vec![Line::styled("required", faint())];
@@ -178,13 +178,13 @@ fn draw_list(f: &mut Frame, g: &Guided, area: Rect) {
     );
     lines.push(Line::raw(""));
     lines.push(Line::styled("optional", faint()));
-    lines.push(list_row(
-        g,
-        StepId::ConnectClaude,
-        StepId::ConnectClaude == selected,
-    ));
+    lines.extend(
+        StepId::OPTIONAL
+            .iter()
+            .map(|s| list_row(g, *s, *s == selected)),
+    );
     f.render_widget(Paragraph::new(lines), inner);
-    if inner.height >= 12 {
+    if inner.height >= 14 {
         let done = g.required_done();
         let filled = (done * 3).min(BAR);
         let bar = Line::from(vec![
@@ -496,6 +496,11 @@ fn intro(g: &Guided, s: StepId) -> Vec<String> {
             "which  claude mcp add-json --scope user millhouse",
             "       Claude gets a helper that reads the token file, never the token itself.",
         ]),
+        StepId::Voice => v(&[
+            "Talk to the board: \"open ticket one\", \"queue the sound ticket\". The microphone is",
+            "on while the board is in front; ctrl-\\ mutes it. Speech becomes text on this",
+            "computer; the text and what is on the screen go to Claude, on your Claude plan.",
+        ]),
     }
 }
 
@@ -515,7 +520,7 @@ fn welcome(g: &Guided, w: usize, out: &mut Vec<Line<'static>>) {
         &[
             "millhouse hands each ticket to a Claude agent inside an osh sandbox.",
             "Before the board opens, six things must be ready. Setup does each one in turn",
-            "and asks before it changes anything; one more step is optional.",
+            "and asks before it changes anything; two more steps are optional.",
             "",
         ],
         w,
@@ -529,6 +534,7 @@ fn welcome(g: &Guided, w: usize, out: &mut Vec<Line<'static>>) {
         StepId::ClaudeAgents => "run claude setup-token, paste its token".into(),
         StepId::MillhouseServer => format!("millhouse serve --detach (port {})", g.port),
         StepId::ConnectClaude => "optional: millhouse mcp add".into(),
+        StepId::Voice => "optional: talk to the board".into(),
     };
     // a description that does not fit in one line is left out (the step's own screen has it)
     let lead = 1 + 2 + 22;
@@ -549,7 +555,9 @@ fn welcome(g: &Guided, w: usize, out: &mut Vec<Line<'static>>) {
         table(s.number().unwrap_or(0).to_string(), s, out);
     }
     out.push(blank());
-    table("+".into(), StepId::ConnectClaude, out);
+    for s in StepId::OPTIONAL {
+        table("+".into(), s, out);
+    }
     out.push(blank());
     para(
         "No project is made here: you create one on the board when setup is done.",
@@ -560,7 +568,20 @@ fn welcome(g: &Guided, w: usize, out: &mut Vec<Line<'static>>) {
     out.push(press("start with osh sandboxes"));
 }
 
+const TALK: &str =
+    "just talk while the board is in front: \"open ticket one\" · ctrl-\\ mutes the microphone";
+
 fn done(g: &Guided, w: usize, out: &mut Vec<Line<'static>>) {
+    let voice = matches!(g.view(StepId::Voice), StepView::Passed { .. });
+    if g.offer {
+        para("Voice control is ready.", w, out);
+        out.push(blank());
+        labelled("voice   ", TALK, bright(), w, out);
+        microphone(w, out);
+        out.push(blank());
+        out.push(press(then_text(g)));
+        return;
+    }
     para(
         &format!(
             "millhouse is set up. The server runs in the background on port {}.",
@@ -595,11 +616,12 @@ fn done(g: &Guided, w: usize, out: &mut Vec<Line<'static>>) {
     next("N", "on the board: a ticket for that project", out);
     next("Q", "queue it: an agent picks it up", out);
     let skipped = *g.view(StepId::ConnectClaude) == StepView::Skipped;
+    let no_voice = *g.view(StepId::Voice) == StepView::Skipped;
     let note = match g.view(StepId::ClaudeAgents) {
         StepView::Passed { note: Some(n) } => Some(n.clone()),
         _ => None,
     };
-    if skipped || note.is_some() {
+    if skipped || no_voice || voice || note.is_some() {
         out.push(blank());
     }
     if skipped {
@@ -611,14 +633,42 @@ fn done(g: &Guided, w: usize, out: &mut Vec<Line<'static>>) {
             ),
         ]));
     }
+    if no_voice {
+        out.push(ind(vec![
+            sp("skipped  ", faint()),
+            sp("voice control · millhouse voice setup, any time", bright()),
+        ]));
+    }
+    if voice {
+        labelled("voice   ", TALK, bright(), w, out);
+    }
     if let Some(n) = note {
         labelled("image   ", &n, bright(), w, out);
     }
+    if voice {
+        microphone(w, out);
+    }
     out.push(blank());
-    out.push(press(match g.then {
+    out.push(press(then_text(g)));
+}
+
+/// What macOS asks at the first use.
+fn microphone(w: usize, out: &mut Vec<Line<'static>>) {
+    if cfg!(target_os = "macos") {
+        out.push(blank());
+        para(
+            "macOS asks for the microphone the first time: allow it for your terminal.",
+            w,
+            out,
+        );
+    }
+}
+
+fn then_text(g: &Guided) -> &'static str {
+    match g.then {
         Then::OpenBoard => "open the board",
         Then::Continue => "continue",
-    }));
+    }
 }
 
 /// The lines of a step; true when the pane goes under them.
@@ -648,6 +698,7 @@ fn step_body(g: &Guided, s: StepId, w: usize, out: &mut Vec<Line<'static>>) -> b
                     PaneJob::UpgradeOsh => "the upgrade ended; millhouse is reading osh's version",
                     PaneJob::InstallClaude => "the install ended; millhouse is looking for claude",
                     PaneJob::SetupToken => "claude setup-token ended",
+                    PaneJob::SetUpVoice => "the setup ended; millhouse is checking what is there",
                 };
                 para(what, w, out);
                 out.push(blank());
@@ -675,10 +726,20 @@ fn step_body(g: &Guided, s: StepId, w: usize, out: &mut Vec<Line<'static>>) -> b
                 labelled(label, &n, bright(), w, out);
             }
         }
+        StepView::Skipped if s == StepId::Voice => {
+            para("skipped; millhouse voice setup, any time", w, out);
+        }
         StepView::Skipped => {
             para("skipped; M then r on the board, any time", w, out);
         }
         view => {
+            if g.offer && s == StepId::Voice {
+                para(
+                    "New in this version, and optional (later: millhouse voice setup).",
+                    w,
+                    out,
+                );
+            }
             copy(g, s, w, out);
             let joined = s == StepId::ConnectClaude
                 && matches!(
@@ -700,7 +761,8 @@ fn pane_runs(g: &Guided, job: PaneJob, view: &StepView, w: usize, out: &mut Vec<
         StepView::NeedsYou(
             NeedsYou::InstallOsh { with }
             | NeedsYou::UpgradeOsh { with, .. }
-            | NeedsYou::InstallClaude { with },
+            | NeedsYou::InstallClaude { with }
+            | NeedsYou::SetUpVoice { with, .. },
         ) => with.clone(),
         _ => String::new(),
     };
@@ -735,6 +797,15 @@ fn pane_runs(g: &Guided, job: PaneJob, view: &StepView, w: usize, out: &mut Vec<
             para("Installing Claude Code in the pane below:", w, out);
             runs(&with, out);
             para("When it ends, millhouse checks for claude.", w, out);
+        }
+        PaneJob::SetUpVoice => {
+            para("Setting voice control up in the pane below:", w, out);
+            runs(&with, out);
+            para(
+                "Answer it there if it asks (for your password, say).",
+                w,
+                out,
+            );
         }
         PaneJob::SetupToken => paras(
             &[
@@ -832,6 +903,9 @@ fn not_passed(
         StepView::NeedsYou(NeedsYou::InstallClaude { with }) => {
             install(g, "Claude Code", PaneJob::InstallClaude, with, w, out);
         }
+        StepView::NeedsYou(NeedsYou::SetUpVoice { missing, with }) => {
+            voice(g, missing, with, w, out);
+        }
         StepView::NeedsYou(NeedsYou::UpgradeOsh {
             found,
             needed,
@@ -890,7 +964,50 @@ fn not_passed(
             StepId::ClaudeCode => out.push(press("check for it")),
             StepId::ClaudeAgents => out.push(press("begin")),
             StepId::ConnectClaude => not_registered(None, w, out),
+            StepId::Voice => out.push(press("check what it needs")),
         },
+    }
+}
+
+/// What voice control lacks, how the last try ended, and the keys.
+fn voice(g: &Guided, missing: &[String], with: &str, w: usize, out: &mut Vec<Line<'static>>) {
+    if g.ssh {
+        para(
+            "You are here over ssh: it would use this computer's microphone, not yours. Better skip it.",
+            w,
+            out,
+        );
+        out.push(blank());
+    }
+    para("Setup gets what is missing:", w, out);
+    for m in missing {
+        labelled("  -", m, bright(), w, out);
+    }
+    if !g.offer {
+        runs(with, out);
+    }
+    let again = match g.last_exit {
+        Some((PaneJob::SetUpVoice, code)) => {
+            let how = match code {
+                Some(0) => "the setup ended, but something is still missing".to_string(),
+                Some(n) => format!("the setup exited with {n}"),
+                None => "the setup was stopped".into(),
+            };
+            out.push(blank());
+            out.push(ind(vec![sp(how, fg(theme::FAILED))]));
+            true
+        }
+        _ => false,
+    };
+    out.push(blank());
+    let mut keys = keyed("y", if again { "try again" } else { "set it up" });
+    keys.push(Span::raw("   "));
+    if g.offer {
+        keys.extend(keyed("s", "not now"));
+        out.push(ind(keys));
+    } else {
+        keys.extend(keyed("s", "skip, do it later"));
+        out.push(ind(keys));
     }
 }
 

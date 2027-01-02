@@ -476,6 +476,25 @@ async fn gate<G: GateIo>(
     Err(ExitCode::FAILURE)
 }
 
+/// Whether plain `millhouse` offers voice control now: once, to an owner whose setup was
+/// done before there was such a step (an upgrade). Not over ssh, where the microphone is
+/// another computer's. Voice control that is there already is only noted.
+fn offers_voice(home: &Path, ssh: bool, missing: impl FnOnce() -> Vec<String>) -> bool {
+    if ssh || SetupState::load(home).steps.contains_key(&StepId::Voice) {
+        return false;
+    }
+    if !missing().is_empty() {
+        return true;
+    }
+    let done = StepResult::Passed {
+        at: time::OffsetDateTime::now_utc(),
+    };
+    if let Err(e) = record(home, StepId::Voice, Some(done)) {
+        eprintln!("millhouse: could not save the setup state: {e}");
+    }
+    false
+}
+
 /// A foreground `serve` whose gate ran the guided setup finds the server already running:
 /// the setup's last step started it in the background. Says so instead of failing on the
 /// serve lock. `running` (the server's port, when it runs) is asked only for that command.
@@ -775,6 +794,10 @@ async fn setup(yes: bool, tickets_dir: Option<PathBuf>) -> std::io::Result<ExitC
         Ok(None) => {}
         Ok(Some(aside)) => eprintln!("millhouse: {}", moved_aside_text(&aside)),
         Err(e) => eprintln!("millhouse: could not save the setup state: {e}"),
+    }
+    // Not got here: a server has no use for the download.
+    if !millhouse::voice::cli::missing(&home).is_empty() {
+        println!("voice control (optional): not set up; run: millhouse voice setup");
     }
     Ok(if all_clear(&checks) {
         ExitCode::SUCCESS
@@ -1750,6 +1773,20 @@ async fn run_main() -> ExitCode {
         {
             e.arm();
         }
+        let ssh = millhouse::setup::over_ssh();
+        if plain
+            && gated == Gated::Passed
+            && interactive()
+            && offers_voice(&home, ssh, || millhouse::voice::cli::missing(&home))
+        {
+            match run_guided(&home, None, Some(StepId::Voice), then).await {
+                Ok(GuidedEnd::Done) => {}
+                Ok(GuidedEnd::Quit) => return ExitCode::SUCCESS,
+                Ok(GuidedEnd::Signalled(sig)) => return signal_exit(sig),
+                // the board does not need it
+                Err(e) => eprintln!("millhouse: {e}"),
+            }
+        }
     }
     let Some(command) = cli.command else {
         // Without a terminal nothing is opened and no server is started.
@@ -2075,6 +2112,23 @@ mod tests {
                 .is_err()
         );
         assert!(io.checks.borrow().is_empty(), "the re-check ran");
+    }
+
+    #[test]
+    fn voice_control_is_offered_once_after_an_upgrade() {
+        let d = tempfile::tempdir().unwrap();
+        let lacks = || vec!["the speech model".to_string()];
+        assert!(offers_voice(d.path(), false, lacks));
+        assert!(!offers_voice(d.path(), true, lacks), "over ssh");
+        let skipped = StepResult::Skipped {
+            at: time::OffsetDateTime::UNIX_EPOCH,
+        };
+        record(d.path(), StepId::Voice, Some(skipped)).unwrap();
+        assert!(!offers_voice(d.path(), false, lacks));
+        // there already: noted, not asked
+        let d = tempfile::tempdir().unwrap();
+        assert!(!offers_voice(d.path(), false, Vec::new));
+        assert!(SetupState::load(d.path()).passed(StepId::Voice));
     }
 
     #[tokio::test]
